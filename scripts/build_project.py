@@ -21,7 +21,7 @@ import uuid
 import unicodedata
 import zipfile
 
-VERSION = "2.2.0"
+VERSION = "2.4.1"
 MAX_ARCHIVE = 1024 * 1024 * 1024
 MAX_TOTAL = 4 * 1024 * 1024 * 1024
 MAX_FILE = MAX_ARCHIVE
@@ -530,12 +530,24 @@ def info_overrides(app: dict) -> dict:
     result["StudioConfiguration"] = {"apiBaseURL": app.get("apiBaseURL", "")}
     return result
 
+def ipa_filename(name):
+    stem = "".join(c if c.isalnum() or c in "-_" else "-" for c in str(name))[:60].strip("-_")
+    return (stem if stem and stem.lower() != "app" else "Project") + ".ipa"
+
+
 def patch_ipa_app(app_dir: pathlib.Path, config: dict):
     info_file = app_dir / "Info.plist"
     require(info_file.is_file(), "Compiled app is missing Info.plist")
     with info_file.open("rb") as reader:
         info = plistlib.load(reader)
     info.update(info_overrides(config["app"]))
+    name = info.get("CFBundleDisplayName") or info.get("CFBundleName")
+    if not name or name.strip().lower() == "app":
+        name = config.get("name") or app_dir.stem
+        if name.strip().lower() == "app":
+            name = app_dir.stem if app_dir.stem.lower() != "app" else "Project"
+    info["CFBundleDisplayName"] = name
+    info["CFBundleName"] = name
     with info_file.open("wb") as writer:
         plistlib.dump(info, writer, fmt=plistlib.FMT_BINARY)
     # All products created here are explicitly unsigned; remove stale embedded signatures.
@@ -692,9 +704,9 @@ def compile_project(root: pathlib.Path, config: dict, info: dict, work: pathlib.
     shutil.copytree(products[0], app_dir, symlinks=True)
     final_info = patch_ipa_app(app_dir, config)
     # zip preserves executable permissions and framework symlinks unlike a default ZipFile write.
-    ipa = output / "App.ipa"
+    ipa = output / ipa_filename(final_info.get("CFBundleDisplayName") or final_info.get("CFBundleName") or "Project")
     run(["/usr/bin/zip", "-qry", str(ipa), "Payload"], payload.parent, work)
-    manifest = {"builderVersion": VERSION, "filename": "App.ipa", "sha256": sha256(ipa), "size": ipa.stat().st_size,
+    manifest = {"builderVersion": VERSION, "filename": ipa.name, "sha256": sha256(ipa), "size": ipa.stat().st_size,
                 "bundleID": final_info.get("CFBundleIdentifier", ""), "displayName": final_info.get("CFBundleDisplayName", final_info.get("CFBundleName", "App")),
                 "version": final_info.get("CFBundleShortVersionString", ""), "buildNumber": final_info.get("CFBundleVersion", ""),
                 "minimumIOS": final_info.get("MinimumOSVersion", ""), "scheme": scheme, "configuration": configuration, "signing": "unsigned"}
