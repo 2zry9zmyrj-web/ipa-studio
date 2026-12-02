@@ -1,5 +1,5 @@
-name: IPA Studio 2.0 Installer and Update
-run-name: 'IPA Studio 2.0 • ${{ github.run_number }}'
+name: IPA Studio 2.2 Installer and Update
+run-name: 'IPA Studio 2.2 • ${{ github.run_number }}'
 on:
   workflow_dispatch:
 permissions:
@@ -7,7 +7,7 @@ permissions:
 jobs:
   build-studio:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -15,6 +15,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Install XcodeGen
         run: command -v xcodegen >/dev/null || brew install xcodegen
       - name: Locate source or safely unpack uploaded distribution
@@ -22,9 +25,8 @@ jobs:
           python3 - <<'PY'
           import pathlib,zipfile,stat,shutil
           root=pathlib.Path('.')
-          if not (root/'Sources').is_dir():
-            archive=root/'IPA-Studio-2.0.zip'
-            assert archive.is_file(), 'Upload IPA-Studio-2.0.zip to repository root, or commit extracted source tree'
+          archive=next((root/name for name in ['IPA-Studio-2.0.zip','IPA-Studio-2.2.zip','IPA-Studio-2.1.zip'] if (root/name).is_file()),root/'IPA-Studio-2.0.zip')
+          if archive.is_file():
             destination=pathlib.Path('studio-distribution');destination.mkdir()
             with zipfile.ZipFile(archive) as z:
               assert len(z.infolist())<15000 and sum(i.file_size for i in z.infolist())<100_000_000
@@ -37,6 +39,8 @@ jobs:
             roots=[p.parent for p in destination.rglob('project.yml') if (p.parent/'Sources').is_dir() and (p.parent/'scripts/build_project.py').is_file()]
             assert len(roots)==1, 'Expected exactly one IPA Studio source tree'
             root=roots[0]
+          else:
+            assert (root/'Sources').is_dir() and (root/'scripts/build_project.py').is_file(), 'Upload IPA-Studio-2.0.zip to repository root, or commit extracted source tree'
           pathlib.Path('studio-source-path.txt').write_text(str(root.resolve()))
           PY
       - name: Run builder tests and compile IPA Studio
@@ -46,14 +50,22 @@ jobs:
           SOURCE="$(cat studio-source-path.txt)"
           cd "$SOURCE"
           python3 -m unittest discover -s tests -v
+          node --test Community-Backend/tests/api.test.mjs
           mkdir -p "$RUNNER_TEMP/studio-diagnostics" "$RUNNER_TEMP/studio-output"
           xcodegen generate
           xcodebuild -project IPAStudio.xcodeproj -scheme App -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/derived" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build 2>&1 | tee "$RUNNER_TEMP/studio-diagnostics/compile.log"
           mkdir -p "$RUNNER_TEMP/studio-package/Payload"
           cp -R "$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/IPAStudio.app" "$RUNNER_TEMP/studio-package/Payload/IPAStudio.app"
           cd "$RUNNER_TEMP/studio-package"
-          zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-2.0.ipa" Payload
-          shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-2.0.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
+          zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-2.2.ipa" Payload
+          shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-2.2.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
+      - name: Real simulator XCTest suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE="$(cat studio-source-path.txt)"
+          cd "$SOURCE"
+          python3 scripts/run_ios_tests.py "$RUNNER_TEMP/studio-diagnostics/StudioTests.xcresult"
       - name: Real smoke builds of bundled test projects
         shell: bash
         run: |
@@ -71,7 +83,7 @@ jobs:
           retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
-          name: IPA-Studio-2.0
+          name: IPA-Studio-2.2
           path: ${{ runner.temp }}/studio-output/
           if-no-files-found: error
           retention-days: 7
