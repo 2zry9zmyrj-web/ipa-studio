@@ -4,13 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       build_id:
-        description: UUID for inbox/<UUID>.zip
+        description: Build UUID
         required: true
         type: string
       source_sha:
-        description: Immutable source commit SHA
+        description: release:<id>:<sha256> or legacy immutable commit SHA
         required: true
         type: string
+      native_preview:
+        description: Capture a real simulator screenshot after device compilation
+        type: boolean
+        default: false
       configuration:
         description: Xcode configuration
         type: choice
@@ -28,9 +32,9 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     permissions:
-      contents: read
+      contents: write
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -45,27 +49,22 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           GH_READ_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
-          import os,re,pathlib,urllib.request,json,base64,shutil
-          build_id=os.environ['BUILD_ID']; sha=os.environ['SOURCE_SHA']
-          assert re.fullmatch(r'[0-9a-fA-F-]{36}',build_id), 'Invalid build ID'
-          assert re.fullmatch(r'[0-9a-fA-F]{40}',sha), 'Invalid immutable commit SHA'
-          repo=os.environ['GITHUB_REPOSITORY']
-          url=f'https://api.github.com/repos/{repo}/contents/inbox/{build_id}.zip?ref={sha}'
-          request=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_READ_TOKEN'],'Accept':'application/vnd.github.raw+json','X-GitHub-Api-Version':'2022-11-28'})
-          path=pathlib.Path('input');path.mkdir()
-          with urllib.request.urlopen(request,timeout=60) as response, (path/'project.zip').open('wb') as out:
-            total=0
-            while chunk:=response.read(1024*1024):
-              total+=len(chunk);assert total<=25*1024*1024, 'ZIP exceeds 25 MiB';out.write(chunk)
-          shutil.copyfile('scripts/build_project.py',path/'build_project.py')
-          PY
+          python3 scripts/fetch_transfer.py
+          cp scripts/build_project.py input/build_project.py
+          cp scripts/smart_build.py input/smart_build.py
       - uses: actions/upload-artifact@v4
         with:
           name: source-${{ inputs.build_id }}
           path: input/
           retention-days: 1
           if-no-files-found: error
+      - name: Remove received temporary transfer
+        if: success()
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BUILD_ID: ${{ inputs.build_id }}
+        run: python3 scripts/fetch_transfer.py --cleanup
   compile:
     needs: prepare
     runs-on: macos-latest
@@ -99,6 +98,17 @@ jobs:
           name: IPA-${{ inputs.build_id }}
           path: ${{ runner.temp }}/studio-output/
           if-no-files-found: error
+          retention-days: 7
+      - name: Real optional simulator preview
+        if: inputs.native_preview == true
+        continue-on-error: true
+        run: python3 "$RUNNER_TEMP/studio-input/build_project.py" preview "$RUNNER_TEMP/studio-input/project.zip" --work "$RUNNER_TEMP/preview-work" --output "$RUNNER_TEMP/preview-output"
+      - uses: actions/upload-artifact@v4
+        if: inputs.native_preview == true
+        with:
+          name: Preview-${{ inputs.build_id }}
+          path: ${{ runner.temp }}/preview-output/
+          if-no-files-found: warn
           retention-days: 7
       - name: Upload diagnostics even on build failure
         if: always()
