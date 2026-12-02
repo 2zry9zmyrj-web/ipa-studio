@@ -1,5 +1,5 @@
-name: IPA Studio 2.3 Installer and Update
-run-name: 'IPA Studio 2.3 • ${{ github.run_number }}'
+name: IPA Studio 2.3.1 Installer and Update
+run-name: 'IPA Studio 2.3.1 • ${{ github.run_number }}'
 on:
   workflow_dispatch:
     inputs:
@@ -31,7 +31,7 @@ jobs:
           python3 - <<'PY'
           import pathlib,zipfile,stat,shutil
           root=pathlib.Path('.')
-          archive=next((root/name for name in ['IPA-Studio-2.0.zip','IPA-Studio-2.3.zip','IPA-Studio-2.2.1.zip','IPA-Studio-2.2.zip','IPA-Studio-2.1.zip'] if (root/name).is_file()),root/'IPA-Studio-2.0.zip')
+          archive=next((root/name for name in ['IPA-Studio-2.0.zip','IPA-Studio-2.3.1.zip','IPA-Studio-2.2.1.zip','IPA-Studio-2.2.zip','IPA-Studio-2.1.zip'] if (root/name).is_file()),root/'IPA-Studio-2.0.zip')
           if archive.is_file():
             destination=pathlib.Path('studio-distribution');destination.mkdir()
             with zipfile.ZipFile(archive) as z:
@@ -69,11 +69,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/studio-package/Payload"
           cp -R "$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/IPAStudio.app" "$RUNNER_TEMP/studio-package/Payload/IPAStudio.app"
           cd "$RUNNER_TEMP/studio-package"
-          zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-2.3.ipa" Payload
-          shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-2.3.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
+          zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-2.3.1.ipa" Payload
+          shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-2.3.1.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: IPA-Studio-2.3
+          name: IPA-Studio-2.3.1
           path: ${{ runner.temp }}/studio-output/
           if-no-files-found: error
           retention-days: 7
