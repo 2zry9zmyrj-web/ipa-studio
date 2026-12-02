@@ -1,5 +1,5 @@
-name: IPA Studio 2.3.1 Installer and Update
-run-name: 'IPA Studio 2.3.1 • ${{ github.run_number }}'
+name: IPA Studio 2.4 Installer and Update
+run-name: 'IPA Studio 2.4 • ${{ github.run_number }}'
 on:
   workflow_dispatch:
     inputs:
@@ -31,7 +31,7 @@ jobs:
           python3 - <<'PY'
           import pathlib,zipfile,stat,shutil
           root=pathlib.Path('.')
-          archive=next((root/name for name in ['IPA-Studio-2.0.zip','IPA-Studio-2.3.1.zip','IPA-Studio-2.2.1.zip','IPA-Studio-2.2.zip','IPA-Studio-2.1.zip'] if (root/name).is_file()),root/'IPA-Studio-2.0.zip')
+          archive=next((root/name for name in ['IPA-Studio-2.0.zip','IPA-Studio-2.4.zip','IPA-Studio-2.2.1.zip','IPA-Studio-2.2.zip','IPA-Studio-2.1.zip'] if (root/name).is_file()),root/'IPA-Studio-2.0.zip')
           if archive.is_file():
             destination=pathlib.Path('studio-distribution');destination.mkdir()
             with zipfile.ZipFile(archive) as z:
@@ -42,11 +42,13 @@ jobs:
                 assert not p.is_absolute() and '..' not in p.parts and '\\' not in i.filename and not stat.S_ISLNK(i.external_attr>>16)
                 assert str(p).casefold() not in seen;seen.add(str(p).casefold())
               z.extractall(destination)
-            roots=[p.parent for p in destination.rglob('project.yml') if (p.parent/'Sources').is_dir() and (p.parent/'scripts/build_project.py').is_file()]
-            assert len(roots)==1, 'Expected exactly one IPA Studio source tree'
+            roots=[p.parent for p in destination.rglob('project.yml') if (p.parent/'Sources').is_dir() and (p.parent/'scripts/build_project.py').is_file() and (p.parent/'Builder/project-build.yml').is_file() and 'Legacy' not in p.relative_to(destination).parts]
+            print('Archive:', archive, 'bytes:', archive.stat().st_size, 'Candidates:', [str(p) for p in roots])
+            if len(roots)!=1: raise SystemExit('Expected one current Studio source tree; found '+str(len(roots))+'. Check uploaded ZIP and its project.yml, Sources, scripts and Builder directories.')
             root=roots[0]
           else:
             assert (root/'Sources').is_dir() and (root/'scripts/build_project.py').is_file(), 'Upload IPA-Studio-2.0.zip to repository root, or commit extracted source tree'
+          print('Selected source:', root, 'project.yml:', (root/'project.yml').read_text().splitlines()[:4])
           pathlib.Path('studio-source-path.txt').write_text(str(root.resolve()))
           PY
       - name: Run builder and server tests
@@ -69,11 +71,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/studio-package/Payload"
           cp -R "$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/IPAStudio.app" "$RUNNER_TEMP/studio-package/Payload/IPAStudio.app"
           cd "$RUNNER_TEMP/studio-package"
-          zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-2.3.1.ipa" Payload
-          shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-2.3.1.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
+          zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-2.4.ipa" Payload
+          shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-2.4.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: IPA-Studio-2.3.1
+          name: IPA-Studio-2.4
           path: ${{ runner.temp }}/studio-output/
           if-no-files-found: error
           retention-days: 7
