@@ -21,11 +21,11 @@ import uuid
 import unicodedata
 import zipfile
 
-VERSION = "2.0.0"
-MAX_ARCHIVE = 25 * 1024 * 1024
-MAX_TOTAL = 250 * 1024 * 1024
-MAX_FILE = 100 * 1024 * 1024
-MAX_ENTRIES = 10000
+VERSION = "2.2.0"
+MAX_ARCHIVE = 1024 * 1024 * 1024
+MAX_TOTAL = 4 * 1024 * 1024 * 1024
+MAX_FILE = MAX_ARCHIVE
+MAX_ENTRIES = 100000
 SKIP = {"__MACOSX", ".DS_Store", ".git", "node_modules"}
 SENSITIVE = {".env", ".env.local", ".env.production", "credentials.json", "id_rsa", "id_ed25519"}
 
@@ -52,7 +52,7 @@ def contained(root: pathlib.Path, name: str) -> pathlib.Path:
     return result
 
 def extract_checked(source: pathlib.Path, destination: pathlib.Path):
-    require(source.stat().st_size <= MAX_ARCHIVE, "ZIP exceeds 25 MiB upload limit")
+    require(source.stat().st_size <= MAX_ARCHIVE, "ZIP exceeds 1 GiB transfer limit")
     require(not destination.exists() or not any(destination.iterdir()), "Extraction destination must be empty")
     destination.mkdir(parents=True, exist_ok=True)
     try:
@@ -71,9 +71,9 @@ def extract_checked(source: pathlib.Path, destination: pathlib.Path):
                 require(stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR), "Special file is not allowed")
                 require(not entry.flag_bits & 1, "Encrypted ZIP archives are not supported")
                 require(entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "Unsupported ZIP compression")
-                require(entry.file_size <= MAX_FILE, "ZIP entry exceeds 100 MiB")
+                require(entry.file_size <= MAX_FILE, "ZIP entry exceeds 1 GiB")
                 total += entry.file_size
-                require(total <= MAX_TOTAL, "Expanded ZIP exceeds 250 MiB")
+                require(total <= MAX_TOTAL, "Expanded ZIP exceeds 4 GiB")
                 require(entry.file_size <= 1024 * 1024 or entry.file_size / max(1, entry.compress_size) <= 300,
                         "Suspicious ZIP expansion ratio")
             free = shutil.disk_usage(destination).free
@@ -87,7 +87,9 @@ def extract_checked(source: pathlib.Path, destination: pathlib.Path):
                 if entry.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
-                require(path.name not in SENSITIVE and path.suffix.lower() not in (".p12", ".p8", ".mobileprovision"),
+                name = path.name.lower()
+                env_secret = name == ".env" or (name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template"))
+                require(not env_secret and name not in SENSITIVE and path.suffix.lower() not in (".p12", ".p8", ".mobileprovision", ".pem", ".key", ".pfx"),
                         "Credentials/certificates must not be included in source ZIPs")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 size = 0
@@ -100,7 +102,7 @@ def extract_checked(source: pathlib.Path, destination: pathlib.Path):
                         writer.write(chunk)
                 require(size == entry.file_size, "ZIP size mismatch")
                 # Preserve executable bit for legitimate checked-in helper files, never special bits.
-                target.chmod(0o755 if mode & 0o111 else 0o644)
+                target.chmod(0o755 if (entry.external_attr >> 16) & 0o111 else 0o644)
     except (zipfile.BadZipFile, RuntimeError, EOFError, OSError) as exc:
         raise BuildError(f"Cannot extract ZIP: {exc}") from exc
     return destination
@@ -268,54 +270,38 @@ def run(command: list[str], cwd: pathlib.Path, work: pathlib.Path, capture=False
 WEB_SWIFT = r'''import SwiftUI
 import UIKit
 import WebKit
-import UniformTypeIdentifiers
 @main struct StudioWebApp: App {
     var body: some Scene { WindowGroup { WebScreen() } }
 }
 struct WebScreen: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> WKWebView {
-        let c = WKWebViewConfiguration()
-        c.websiteDataStore = .default()
-        c.setURLSchemeHandler(context.coordinator, forURLScheme: "studio-web")
-        let config = Bundle.main.object(forInfoDictionaryKey: "StudioConfiguration") as? [String: Any] ?? [:]
-        let encoded = (try? JSONSerialization.data(withJSONObject: config)) ?? Data("{}".utf8)
-        c.userContentController.addUserScript(WKUserScript(source: "window.IPA_STUDIO = " + String(decoding: encoded, as: UTF8.self) + ";", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        let web = WKWebView(frame: .zero, configuration: c)
-        web.navigationDelegate = context.coordinator
-        web.uiDelegate = context.coordinator
-        if #available(iOS 16.4, *) { web.isInspectable = false }
-        var components = URLComponents()
-        components.scheme = "studio-web"; components.host = "local"; components.path = "/__ENTRY__"
-        if let url = components.url { web.load(URLRequest(url: url)) }
+        let c = WKWebViewConfiguration(); c.websiteDataStore = .default()
+        let config = Bundle.main.object(forInfoDictionaryKey:"StudioConfiguration") as? [String:Any] ?? [:]
+        let encoded = (try? JSONSerialization.data(withJSONObject:config)) ?? Data("{}".utf8)
+        c.userContentController.addUserScript(WKUserScript(source:"window.IPA_STUDIO = " + String(decoding:encoded,as:UTF8.self) + ";",injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        let web = WKWebView(frame:.zero,configuration:c); web.navigationDelegate = context.coordinator; web.uiDelegate = context.coordinator
+        if let root = Bundle.main.url(forResource:"Web",withExtension:nil) {
+            let savedPort = UInt16(exactly:UserDefaults.standard.integer(forKey:"studio.http.port")) ?? 0
+            let server = LocalPreviewServer(root:root,port:savedPort); context.coordinator.server = server
+            server.start { [weak web, weak coordinator = context.coordinator] result in DispatchQueue.main.async {
+                guard let web, let coordinator else { return }
+                switch result {
+                case .success(let base): UserDefaults.standard.set(base.port,forKey:"studio.http.port"); let url = base.appendingPathComponent("__ENTRY__"); coordinator.url = url; web.load(URLRequest(url:url))
+                case .failure: web.loadHTMLString("<h1>Не удалось запустить локальный веб-сервер</h1><p>Закройте и откройте приложение.</p>",baseURL:nil)
+                }
+            } }
+        } else { web.loadHTMLString("<h1>Отсутствуют ресурсы Web</h1>",baseURL:nil) }
         return web
     }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler {
-        func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-            guard let url = task.request.url, url.host == "local",
-                  let root = Bundle.main.url(forResource: "Web", withExtension: nil) else {
-                task.didFailWithError(URLError(.badURL)); return
-            }
-            var relative = String(url.path.dropFirst())
-            if relative.isEmpty { relative = "__ENTRY__" }
-            let file = root.appendingPathComponent(relative).standardizedFileURL.resolvingSymlinksInPath()
-            guard file.path.hasPrefix(root.standardizedFileURL.resolvingSymlinksInPath().path + "/"),
-                  let data = try? Data(contentsOf: file) else {
-                task.didFailWithError(URLError(.fileDoesNotExist)); return
-            }
-            let ext = file.pathExtension.lowercased()
-            let mime = ["js": "application/javascript", "mjs": "application/javascript", "css": "text/css", "html": "text/html", "json": "application/json", "wasm": "application/wasm"][ext] ?? UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
-            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": mime, "Access-Control-Allow-Origin": "*", "Content-Length": String(data.count)])!
-            task.didReceive(response); task.didReceive(data); task.didFinish()
-        }
-        func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+    func updateUIView(_ web: WKWebView,context: Context) {}
+    static func dismantleUIView(_ web: WKWebView,coordinator: Coordinator) { coordinator.server?.stop(); web.stopLoading(); web.navigationDelegate = nil; web.uiDelegate = nil }
+    final class Coordinator: NSObject,WKNavigationDelegate,WKUIDelegate {
+        var server: LocalPreviewServer?; var url: URL?
+        func webView(_ webView: WKWebView,decidePolicyFor action: WKNavigationAction,decisionHandler: @escaping (WKNavigationActionPolicy)->Void) {
             guard let url = action.request.url else { decisionHandler(.cancel); return }
-            // Top-level pages stay in the application bundle. HTTPS API requests are unaffected.
-            if url.scheme == "studio-web" && url.host == "local" || url.absoluteString == "about:blank" { decisionHandler(.allow) }
-            else { decisionHandler(.cancel) }
+            let local = url.scheme == "http" && url.host == "127.0.0.1" && url.port == self.url?.port
+            decisionHandler(local || url.absoluteString == "about:blank" ? .allow : .cancel)
         }
         func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                      initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
@@ -349,6 +335,117 @@ struct WebScreen: UIViewRepresentable {
 }
 '''
 
+LOCAL_HTTP_SWIFT = r'''import Foundation
+import Network
+import UniformTypeIdentifiers
+
+/// Loopback only. No credentials, native bridge, directory listing or write methods.
+final class LocalPreviewServer {
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label:"studio.preview.http",qos:.utility)
+    private var connections: [UUID:NWConnection] = [:]
+    private var root: URL
+    private let requestedPort: UInt16
+    private let nonce = UUID().uuidString
+    var log: ((String)->Void)?
+    init(root: URL,port: UInt16 = 0) { self.requestedPort = port; self.root = root.resolvingSymlinksInPath().standardizedFileURL }
+    func start(completion: @escaping (Result<URL,Error>)->Void) {
+        queue.async {
+            do {
+                let parameters = NWParameters.tcp
+                parameters.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:NWEndpoint.Port(rawValue:self.requestedPort) ?? .any)
+                let listener = try NWListener(using:parameters)
+                self.listener = listener
+                var reported = false
+                listener.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        guard !reported, let port = listener.port else { return }; reported = true
+                        completion(.success(URL(string:"http://127.0.0.1:\(port.rawValue)/\(self.nonce)/")!))
+                    case .failed(let error): if !reported { reported = true; completion(.failure(error)) }
+                    default: break
+                    }
+                }
+                listener.newConnectionHandler = { connection in
+                    guard self.connections.count < 32 else { connection.cancel(); return }
+                    let id = UUID(); self.connections[id] = connection
+                    connection.stateUpdateHandler = { state in
+                        if case .cancelled = state { self.connections.removeValue(forKey:id) }
+                        if case .failed = state { connection.cancel() }
+                    }
+                    connection.start(queue:self.queue); self.receive(connection,buffer:Data())
+                    self.queue.asyncAfter(deadline:.now()+60) { [weak connection] in connection?.cancel() }
+                }
+                listener.start(queue:self.queue)
+            } catch { completion(.failure(error)) }
+        }
+    }
+    func stop() { queue.async { self.listener?.cancel(); self.listener = nil; for connection in self.connections.values { connection.cancel() }; self.connections.removeAll() } }
+    private func receive(_ connection: NWConnection,buffer: Data) {
+        connection.receive(minimumIncompleteLength:1,maximumLength:8192) { data,_,complete,error in
+            var buffer = buffer; if let data { buffer.append(data) }
+            guard buffer.count <= 32768 else { self.respond(connection,code:431); return }
+            if buffer.range(of:Data("\r\n\r\n".utf8)) != nil { self.serve(connection,request:String(decoding:buffer,as:UTF8.self)) }
+            else if error == nil && !complete { self.receive(connection,buffer:buffer) }
+            else { connection.cancel() }
+        }
+    }
+    private func respond(_ connection: NWConnection,code: Int) {
+        let data = Data("HTTP/1.1 \(code) Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8)
+        connection.send(content:data,completion:.contentProcessed { _ in connection.cancel() })
+    }
+    private func serve(_ connection: NWConnection,request: String) {
+        let lines = request.components(separatedBy:"\r\n"); let first = (lines.first ?? "").split(separator:" ")
+        guard first.count == 3, ["GET","HEAD"].contains(String(first[0])) else { respond(connection,code:405); return }
+        let raw = String(first[1]).components(separatedBy:"?")[0]
+        guard let decoded = raw.removingPercentEncoding, !decoded.contains("\\"), !decoded.contains("\0") else { respond(connection,code:403); return }
+        let authenticated = lines.contains { $0.lowercased().hasPrefix("cookie:") && $0.contains("studioPreview="+nonce) }
+        guard decoded.hasPrefix("/\(nonce)/") || authenticated else { respond(connection,code:403); return }
+        let relative = decoded.hasPrefix("/\(nonce)/") ? String(decoded.dropFirst(nonce.count+2)) : String(decoded.dropFirst())
+        guard !relative.split(separator:"/",omittingEmptySubsequences:false).contains("..") else { respond(connection,code:403); return }
+        let file = root.appendingPathComponent(relative.isEmpty ? "index.html" : relative).resolvingSymlinksInPath().standardizedFileURL
+        guard file.path.hasPrefix(root.path+"/"), let values = try? file.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]), values.isRegularFile == true, let size = values.fileSize else {
+            log?("HTTP 404 · \(relative.prefix(300))"); respond(connection,code:404); return
+        }
+        // Cross-site pages cannot read private project resources through the loopback server.
+        if let origin = lines.first(where:{$0.lowercased().hasPrefix("origin:")})?.dropFirst(7).trimmingCharacters(in:.whitespaces),
+           origin != "http://127.0.0.1:\(listener?.port?.rawValue ?? 0)" { respond(connection,code:403); return }
+        var start = 0; var end = max(0,size-1); var status = 200
+        if let header = lines.first(where:{$0.lowercased().hasPrefix("range: bytes=")}) {
+            let range = header.dropFirst("range: bytes=".count).split(separator:"-",omittingEmptySubsequences:false)
+            guard range.count == 2, !header.contains(","), size > 0 else { respond(connection,code:416); return }
+            if range[0].isEmpty { guard let suffix = Int(range[1]), suffix > 0 else { respond(connection,code:416); return }; start = max(0,size-suffix) }
+            else { guard let value = Int(range[0]), value >= 0 else { respond(connection,code:416); return }; start = value; if !range[1].isEmpty { guard let value = Int(range[1]) else { respond(connection,code:416); return }; end = min(end,value) } }
+            guard start < size, start <= end else { respond(connection,code:416); return }; status = 206
+        }
+        let length = size == 0 ? 0 : end-start+1
+        let known = ["js":"text/javascript","mjs":"text/javascript","css":"text/css","html":"text/html; charset=utf-8","json":"application/json","wasm":"application/wasm","svg":"image/svg+xml","woff":"font/woff","woff2":"font/woff2"]
+        let mime = known[file.pathExtension.lowercased()] ?? UTType(filenameExtension:file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        var headers = "HTTP/1.1 \(status) OK\r\nContent-Type: \(mime)\r\nContent-Length: \(length)\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nSet-Cookie: studioPreview=\(nonce); Path=/; HttpOnly; SameSite=Strict\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
+        if status == 206 { headers += "Content-Range: bytes \(start)-\(end)/\(size)\r\n" }
+        log?("HTTP \(status) · \(relative.prefix(300))")
+        do {
+            let handle = try FileHandle(forReadingFrom:file); try handle.seek(toOffset:UInt64(start))
+            connection.send(content:Data((headers+"\r\n").utf8),completion:.contentProcessed { error in
+                guard error == nil, first[0] != "HEAD" else { try? handle.close(); connection.cancel(); return }
+                self.sendFile(connection,handle:handle,remaining:length)
+            })
+        } catch { respond(connection,code:500) }
+    }
+    private func sendFile(_ connection: NWConnection,handle: FileHandle,remaining: Int) {
+        guard remaining > 0 else { try? handle.close(); connection.cancel(); return }
+        do {
+            guard let data = try handle.read(upToCount:min(65536,remaining)), !data.isEmpty else { try? handle.close(); connection.cancel(); return }
+            connection.send(content:data,completion:.contentProcessed { error in
+                if error != nil { try? handle.close(); connection.cancel() }
+                else { self.sendFile(connection,handle:handle,remaining:remaining-data.count) }
+            })
+        } catch { try? handle.close(); connection.cancel() }
+    }
+}
+'''
+
+
 def swift_literal(value: str) -> str:
     # Used only for entry path inside the generated Swift string, not source injection.
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
@@ -364,6 +461,8 @@ def generate_spec(destination: pathlib.Path, sources, resources=None, app=None):
             "schemes": {"App": {"build": {"targets": {"App": "all"}}}}}
     if resources:
         spec["targets"]["App"]["sources"] += resources
+        spec["targets"]["App"]["settings"]["base"]["GENERATE_INFOPLIST_FILE"] = False
+        spec["targets"]["App"]["info"] = {"path":"Info.plist","properties":{"NSAppTransportSecurity":{"NSAllowsLocalNetworking":True},"UILaunchScreen":{}}}
     destination.write_text(json.dumps(spec, indent=2), encoding="utf-8") # JSON is a valid YAML 1.2 document.
 
 def wrap_web(root: pathlib.Path, config: dict, work: pathlib.Path, execute=True):
@@ -390,7 +489,8 @@ def wrap_web(root: pathlib.Path, config: dict, work: pathlib.Path, execute=True)
         target.mkdir()
     safe_relative(entry)
     (wrapper / "WebApp.swift").write_text(WEB_SWIFT.replace("__ENTRY__", swift_literal(entry)), encoding="utf-8")
-    generate_spec(wrapper / "project.yml", ["WebApp.swift"], [{"path": "Web", "type": "folder", "buildPhase": "resources"}], config["app"])
+    (wrapper / "LocalPreviewServer.swift").write_text(LOCAL_HTTP_SWIFT,encoding="utf-8")
+    generate_spec(wrapper / "project.yml", ["WebApp.swift", "LocalPreviewServer.swift"], [{"path": "Web", "type": "folder", "buildPhase": "resources"}], config["app"])
     return wrapper
 
 def info_overrides(app: dict) -> dict:
@@ -601,6 +701,53 @@ def compile_project(root: pathlib.Path, config: dict, info: dict, work: pathlib.
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
 
+def simulator_preview(root, config, info, work, output):
+    require(sys.platform == "darwin", "Native preview requires macOS and Xcode Simulator")
+    output.mkdir(parents=True, exist_ok=True)
+    if info["type"] == "web":
+        directory = wrap_web(root, config, work)
+        entry = directory / "project.yml"
+        kind = "xcodegen"
+    elif info["type"] == "swift":
+        directory = root
+        entry = root / ".studio-preview.yml"
+        generate_spec(entry,[{"path":".","excludes":["server","backend","Tests"]}],app=config["app"])
+        kind = "xcodegen"
+    else:
+        entry = contained(root,info["entry"]); directory = entry.parent; kind = info["type"]
+    if kind == "xcodegen":
+        run(["xcodegen","generate","--spec",str(entry)],directory,work)
+        projects = list(directory.glob("*.xcodeproj")); require(len(projects)==1,"Expected one generated project")
+        arguments = ["-project",str(projects[0])]
+    else:
+        arguments = ["-workspace" if kind == "workspace" else "-project",str(entry)]
+    scheme = choose_scheme(parse_xcode_json(run(["xcodebuild",*arguments,"-list","-json"],directory,work,capture=True)),config.get("build",{}).get("scheme"))
+    runtimes = json.loads(run(["xcrun","simctl","list","runtimes","-j"],directory,work,capture=True))["runtimes"]
+    available = [r for r in runtimes if r.get("isAvailable") and "iOS" in r.get("name","")]
+    require(available,"No installed iOS simulator runtime")
+    runtime = sorted(available,key=lambda r:tuple(int(n) for n in r["version"].split(".")))[-1]
+    types = json.loads(run(["xcrun","simctl","list","devicetypes","-j"],directory,work,capture=True))["devicetypes"]
+    devices = [d for d in types if d["name"] == "iPhone 13 Pro"] or [d for d in types if d["name"].startswith("iPhone")]
+    require(devices,"No iPhone simulator device type")
+    device = run(["xcrun","simctl","create","IPAStudioPreview",devices[0]["identifier"],runtime["identifier"]],directory,work,capture=True).strip()
+    try:
+        run(["xcrun","simctl","boot",device],directory,work)
+        run(["xcrun","simctl","bootstatus",device,"-b"],directory,work)
+        derived = work / "PreviewDerived"
+        run(["xcodebuild",*arguments,"-scheme",scheme,"-configuration","Debug","-sdk","iphonesimulator","-destination","id="+device,"-derivedDataPath",str(derived),"CODE_SIGNING_ALLOWED=NO","build"],directory,work,extra=config.get("environment"))
+        products = list((derived/"Build/Products/Debug-iphonesimulator").glob("*.app")); require(len(products)==1,"Expected one simulator app")
+        app = products[0]
+        with (app/"Info.plist").open("rb") as reader: plist = plistlib.load(reader)
+        run(["xcrun","simctl","install",device,str(app)],directory,work)
+        launched = run(["xcrun","simctl","launch",device,plist["CFBundleIdentifier"]],directory,work,capture=True)
+        import time
+        time.sleep(5)
+        # A screenshot is real simulator output, not proof of complete UI correctness.
+        run(["xcrun","simctl","io",device,"screenshot",str(output/"preview.png")],directory,work)
+        (output/"preview.json").write_text(json.dumps({"device":devices[0]["name"],"runtime":runtime["name"],"bundleID":plist["CFBundleIdentifier"],"launch":launched,"kind":"real-simulator-screenshot","uiTests":False},indent=2))
+    finally:
+        run(["xcrun","simctl","delete",device],directory,work,capture=True)
+
 def sha256(path: pathlib.Path):
     digest = hashlib.sha256()
     with path.open("rb") as f:
@@ -610,7 +757,7 @@ def sha256(path: pathlib.Path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("inspect", "build"))
+    parser.add_argument("command", choices=("inspect", "build", "preview"))
     parser.add_argument("archive", type=pathlib.Path)
     parser.add_argument("--work", type=pathlib.Path, required=True)
     parser.add_argument("--output", type=pathlib.Path)
@@ -620,7 +767,14 @@ def main(argv=None):
     args.work.mkdir(parents=True, exist_ok=True)
     try:
         root, config, info = prepare(args.archive.resolve(), args.work)
+        from smart_build import analyze
+        preflight = analyze(root, config)
+        print(json.dumps({"smartPreflight":preflight["findings"]}, ensure_ascii=False))
+        require(not any(f["severity"] == "error" for f in preflight["findings"]), "Smart preflight found blocking configuration issues")
         print(json.dumps({"builderVersion":VERSION, "detected":info, "app":{k:config["app"][k] for k in ("bundleID", "version", "minimumIOS") if k in config["app"]}}, ensure_ascii=False, indent=2))
+        if args.command == "preview":
+            require(args.output is not None, "--output is required for preview")
+            simulator_preview(root, config, info, args.work, args.output.resolve())
         if args.command == "build":
             require(args.output is not None, "--output is required for build")
             compile_project(root, config, info, args.work, args.output.resolve(), args.configuration)
