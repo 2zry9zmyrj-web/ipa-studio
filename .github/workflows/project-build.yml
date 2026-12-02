@@ -1,0 +1,110 @@
+name: IPA Studio Project Builder
+run-name: 'studio:${{ inputs.build_id }}'
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: UUID for inbox/<UUID>.zip
+        required: true
+        type: string
+      source_sha:
+        description: Immutable source commit SHA
+        required: true
+        type: string
+      configuration:
+        description: Xcode configuration
+        type: choice
+        options: [Release, Debug]
+        default: Release
+      timeout_minutes:
+        description: macOS job timeout
+        type: choice
+        options: ['10', '20', '30', '45', '60']
+        default: '30'
+permissions: {}
+concurrency:
+  group: project-${{ inputs.build_id }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Validate request and fetch exact archive
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          GH_READ_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os,re,pathlib,urllib.request,json,base64,shutil
+          build_id=os.environ['BUILD_ID']; sha=os.environ['SOURCE_SHA']
+          assert re.fullmatch(r'[0-9a-fA-F-]{36}',build_id), 'Invalid build ID'
+          assert re.fullmatch(r'[0-9a-fA-F]{40}',sha), 'Invalid immutable commit SHA'
+          repo=os.environ['GITHUB_REPOSITORY']
+          url=f'https://api.github.com/repos/{repo}/contents/inbox/{build_id}.zip?ref={sha}'
+          request=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_READ_TOKEN'],'Accept':'application/vnd.github.raw+json','X-GitHub-Api-Version':'2022-11-28'})
+          path=pathlib.Path('input');path.mkdir()
+          with urllib.request.urlopen(request,timeout=60) as response, (path/'project.zip').open('wb') as out:
+            total=0
+            while chunk:=response.read(1024*1024):
+              total+=len(chunk);assert total<=25*1024*1024, 'ZIP exceeds 25 MiB';out.write(chunk)
+          shutil.copyfile('scripts/build_project.py',path/'build_project.py')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-${{ inputs.build_id }}
+          path: input/
+          retention-days: 1
+          if-no-files-found: error
+  compile:
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    permissions: {}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-${{ inputs.build_id }}
+          path: ${{ runner.temp }}/studio-input
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install trusted XcodeGen tool
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Compile real unsigned device IPA
+        env:
+          CONFIGURATION: ${{ inputs.configuration }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/studio-output" "$RUNNER_TEMP/studio-diagnostics"
+          xcodebuild -version > "$RUNNER_TEMP/studio-diagnostics/toolchain.txt"
+          python3 "$RUNNER_TEMP/studio-input/build_project.py" build "$RUNNER_TEMP/studio-input/project.zip" --work "$RUNNER_TEMP/studio-work" --output "$RUNNER_TEMP/studio-output" --configuration "$CONFIGURATION" 2>&1 | tee "$RUNNER_TEMP/studio-diagnostics/compile.log"
+      - name: Upload compiled IPA and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPA-${{ inputs.build_id }}
+          path: ${{ runner.temp }}/studio-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload diagnostics even on build failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Diagnostics-${{ inputs.build_id }}
+          path: ${{ runner.temp }}/studio-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
