@@ -2,6 +2,12 @@ name: IPA Studio 2.2 Installer and Update
 run-name: 'IPA Studio 2.2 • ${{ github.run_number }}'
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Fast: compile IPA; Smart: add builder tests; Full: simulator and smoke tests'
+        type: choice
+        options: [fast, smart, full]
+        default: fast
 permissions:
   contents: read
 jobs:
@@ -43,14 +49,20 @@ jobs:
             assert (root/'Sources').is_dir() and (root/'scripts/build_project.py').is_file(), 'Upload IPA-Studio-2.0.zip to repository root, or commit extracted source tree'
           pathlib.Path('studio-source-path.txt').write_text(str(root.resolve()))
           PY
-      - name: Run builder tests and compile IPA Studio
+      - name: Run builder and server tests
+        if: inputs.mode != 'fast'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(cat studio-source-path.txt)"
+          python3 -m unittest discover -s tests -v
+          node --test Community-Backend/tests/api.test.mjs
+      - name: Compile IPA Studio
         shell: bash
         run: |
           set -euo pipefail
           SOURCE="$(cat studio-source-path.txt)"
           cd "$SOURCE"
-          python3 -m unittest discover -s tests -v
-          node --test Community-Backend/tests/api.test.mjs
           mkdir -p "$RUNNER_TEMP/studio-diagnostics" "$RUNNER_TEMP/studio-output"
           xcodegen generate
           xcodebuild -project IPAStudio.xcodeproj -scheme App -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/derived" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build 2>&1 | tee "$RUNNER_TEMP/studio-diagnostics/compile.log"
@@ -59,7 +71,14 @@ jobs:
           cd "$RUNNER_TEMP/studio-package"
           zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-2.2.ipa" Payload
           shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-2.2.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IPA-Studio-2.2
+          path: ${{ runner.temp }}/studio-output/
+          if-no-files-found: error
+          retention-days: 7
       - name: Real simulator XCTest suite
+        if: inputs.mode == 'full'
         shell: bash
         run: |
           set -euo pipefail
@@ -67,6 +86,7 @@ jobs:
           cd "$SOURCE"
           python3 scripts/run_ios_tests.py "$RUNNER_TEMP/studio-diagnostics/StudioTests.xcresult"
       - name: Real smoke builds of bundled test projects
+        if: inputs.mode == 'full'
         shell: bash
         run: |
           set -euo pipefail
@@ -76,15 +96,10 @@ jobs:
             python3 scripts/build_project.py build "fixtures/$FIXTURE.zip" --work "$RUNNER_TEMP/smoke-$FIXTURE" --output "$RUNNER_TEMP/studio-smoke/$FIXTURE"
           done
       - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'full'
         with:
           name: IPA-Studio-Smoke-Test-IPAs
           path: ${{ runner.temp }}/studio-smoke/
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        with:
-          name: IPA-Studio-2.2
-          path: ${{ runner.temp }}/studio-output/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
