@@ -1,3 +1,4 @@
+# ipa-studio-builder: 2.2.1
 name: IPA Studio Project Builder
 run-name: 'studio:${{ inputs.build_id }}'
 on:
