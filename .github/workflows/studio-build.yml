@@ -1,5 +1,5 @@
-name: IPA Studio 3.0.1 Installer and Update
-run-name: 'IPA Studio 3.0.1 • ${{ github.run_number }}'
+name: IPA Studio 4.0.0 Installer and Update
+run-name: 'IPA Studio 4.0.0 • ${{ github.run_number }}'
 on:
   workflow_dispatch:
     inputs:
@@ -79,11 +79,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/studio-package/Payload"
           cp -R "$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/IPAStudio.app" "$RUNNER_TEMP/studio-package/Payload/IPAStudio.app"
           cd "$RUNNER_TEMP/studio-package"
-          zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-3.0.1.ipa" Payload
-          shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-3.0.1.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
+          zip -qry "$RUNNER_TEMP/studio-output/IPA-Studio-4.0.0.ipa" Payload
+          shasum -a 256 "$RUNNER_TEMP/studio-output/IPA-Studio-4.0.0.ipa" > "$RUNNER_TEMP/studio-output/SHA256SUMS.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: IPA-Studio-3.0.1
+          name: IPA-Studio-4.0.0
           path: ${{ runner.temp }}/studio-output/
           if-no-files-found: error
           retention-days: 7
