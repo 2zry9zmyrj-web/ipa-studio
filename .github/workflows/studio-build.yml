@@ -52,6 +52,17 @@ jobs:
           print('Selected source:', root, 'project.yml:', (root/'project.yml').read_text().splitlines()[:4])
           pathlib.Path('studio-source-path.txt').write_text(str(root.resolve()))
           PY
+      - name: Configure publisher OAuth Client ID (public repository variable)
+        env:
+          IPA_STUDIO_OAUTH_CLIENT_ID: ${{ vars.IPA_STUDIO_OAUTH_CLIENT_ID }}
+        run: |
+          SOURCE="$(cat studio-source-path.txt)"
+          if [ -f "$SOURCE/scripts/configure_oauth.py" ]; then
+            python3 "$SOURCE/scripts/configure_oauth.py" "$SOURCE"
+          elif [ -n "$IPA_STUDIO_OAUTH_CLIENT_ID" ]; then
+            echo 'Public Client ID injection requires IPA Studio 4.2.0 sources.' >&2
+            exit 1
+          fi
       - name: Run builder and server tests
         if: inputs.mode != 'fast'
         shell: bash
