@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Trusted prepare-stage transfer receiver. Never execute this with project code."""
+import http.client
 import hashlib
 import json
 import os
@@ -71,26 +72,53 @@ def validate_manifest(manifest,build_id,expected):
     checked(total == size,'Chunk sizes do not match archive')
     return chunks
 
+class TransferPending(ValueError):
+    """Incomplete publication/eventual visibility. Retrying reads never changes source data."""
+
+
 def assemble(manifest,build_id,expected,assets,opener,destination):
     chunks = validate_manifest(manifest,build_id,expected)
-    checked(shutil.disk_usage(destination.parent).free > manifest['bytes']+100*1024**2,'Insufficient disk space')
+    checked(shutil.disk_usage(destination.parent).free > manifest['bytes']*2+100*1024**2,'Insufficient disk space')
+    cache = destination.parent / ('.'+destination.name+'.parts426')
+    checked(not cache.is_symlink(),"Unsafe chunk cache")
+    cache.mkdir(exist_ok=True)
     digest = hashlib.sha256()
     writer = destination.open('xb')
     try:
         with writer:
             for chunk in chunks:
                 matches = [a for a in assets if a.get('name') == chunk['name'] and a.get('state') == 'uploaded']
-                checked(len(matches) == 1,'Missing or duplicate chunk')
+                if not matches: raise TransferPending('Missing chunk: '+chunk['name'])
+                # GitHub can retain starter/duplicate metadata after interrupted requests. Only exact digests qualify.
+                if len(matches)>1:
+                    valid=[a for a in matches if a.get('size')==chunk['bytes'] and a.get('digest')=='sha256:'+chunk['sha256']]
+                    checked(valid and len(valid)==len(matches),'Missing or duplicate chunk')
+                    matches=valid[:1]
                 asset = matches[0]
                 checked(asset.get('size') == chunk['bytes'],'Remote size mismatch')
-                h = hashlib.sha256(); size = 0
-                with opener(asset) as reader:
-                    while data := reader.read(1024**2):
-                        size += len(data)
-                        checked(size <= chunk['bytes'],'Chunk grew during download')
-                        h.update(data); digest.update(data); writer.write(data)
-                checked(size == chunk['bytes'] and h.hexdigest() == chunk['sha256'],'Chunk integrity mismatch')
+                verified = cache / (chunk['sha256']+'.part')
+                checked(not verified.is_symlink(),'Unsafe cached chunk')
+                if verified.exists():
+                    h=hashlib.sha256()
+                    with verified.open('rb') as reader:
+                        while data:=reader.read(1024**2):h.update(data)
+                    if verified.stat().st_size!=chunk['bytes'] or h.hexdigest()!=chunk['sha256']:verified.unlink()
+                if not verified.exists():
+                    temporary=verified.with_suffix('.partial');temporary.unlink(missing_ok=True)
+                    h=hashlib.sha256();size=0
+                    try:
+                        with opener(asset) as reader,temporary.open('xb') as output:
+                            while data:=reader.read(1024**2):
+                                size+=len(data);checked(size<=chunk['bytes'],'Chunk grew during download');h.update(data);output.write(data)
+                        if size<chunk['bytes']:raise TransferPending('Incomplete chunk: '+chunk['name'])
+                        checked(size==chunk['bytes'] and h.hexdigest()==chunk['sha256'],'Chunk integrity mismatch')
+                        temporary.replace(verified)
+                    except BaseException:
+                        temporary.unlink(missing_ok=True);raise
+                with verified.open('rb') as reader:
+                    while data:=reader.read(1024**2):digest.update(data);writer.write(data)
         checked(destination.stat().st_size == manifest['bytes'] and digest.hexdigest() == expected,'Archive integrity mismatch')
+        shutil.rmtree(cache)
     except BaseException:
         destination.unlink(missing_ok=True)
         raise
@@ -150,7 +178,8 @@ def fetch(repo,build_id,source,token,destination):
         checked(type(asset['id']) is int,'Invalid asset ID')
         return open_asset('https://api.github.com'+root+'/releases/assets/'+str(asset['id']),token)
     manifests = [a for a in assets if a.get('name') == 'transfer.json' and a.get('state') == 'uploaded']
-    checked(len(manifests)==1,'Transfer is not complete')
+    if not manifests:raise TransferPending('Transfer is not complete')
+    checked(len(manifests)==1,'Duplicate transfer manifest')
     with opener(manifests[0]) as reader:
         raw = reader.read(128*1024+1)
     checked(len(raw)<=128*1024,'Manifest too large')
@@ -168,13 +197,22 @@ def cleanup(repo, build_id, source, token):
     api(path,token,method='DELETE')
 
 def receive_with_wait(repo,build_id,source,token,destination,wait_seconds=0,clock=time.monotonic,sleep=time.sleep):
-    """Only a missing completion manifest is retryable. Corruption/auth/traversal are fatal."""
-    deadline=clock()+wait_seconds
+    """Bounded read-only retry; verified chunk cache survives outages and process restarts."""
+    deadline=clock()+(wait_seconds if wait_seconds>0 else 90 if source.startswith("release:") else 0)
     while True:
         try: return fetch(repo,build_id,source,token,destination)
-        except ValueError as error:
-            if str(error) != 'Transfer is not complete' or clock() >= deadline: raise
-            sleep(min(15,max(0,deadline-clock())))
+        except (ValueError,urllib.error.URLError,TimeoutError,ConnectionError,http.client.IncompleteRead) as error:
+            pending=isinstance(error,TransferPending) or str(error)=='Transfer is not complete'
+            transient=isinstance(error,(TimeoutError,ConnectionError,urllib.error.URLError,http.client.IncompleteRead))
+            delay=5
+            if isinstance(error,urllib.error.HTTPError):
+                headers=error.headers or {}
+                transient=error.code in (404,408,429,500,502,503,504) or (error.code==403 and headers.get('Retry-After') is not None)
+                if headers.get('Retry-After'):
+                    try:delay=max(5,float(headers['Retry-After']))
+                    except ValueError:pass
+            if not (pending or transient) or clock()>=deadline or delay>max(5,deadline-clock()):raise
+            sleep(min(delay,max(0,deadline-clock())))
 
 if __name__ == '__main__':
     import sys

@@ -1,4 +1,6 @@
-# ipa-studio-builder: 3.0.2
+# ipa-studio-builder: 3.0.3
+# ipa-studio-transfer: 2
+# ipa-studio-runner-select: 1
 # ipa-studio-flutter: 1
 name: IPA Studio Project Builder
 run-name: 'studio:${{ inputs.build_id }}'
@@ -22,6 +24,11 @@ on:
         type: choice
         options: [Release, Debug]
         default: Release
+      runner:
+        description: Standard macOS runner
+        type: choice
+        options: [macos-latest, macos-15-intel, macos-26-intel]
+        default: macos-latest
       timeout_minutes:
         description: macOS job timeout
         type: choice
@@ -61,17 +68,9 @@ jobs:
           path: input/
           retention-days: 1
           if-no-files-found: error
-      - name: Remove received temporary transfer
-        if: success()
-        env:
-          GH_READ_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          WAIT_FOR_SOURCE: ${{ inputs.wait_for_source }}
-          BUILD_ID: ${{ inputs.build_id }}
-        run: python3 scripts/fetch_transfer.py --cleanup
   compile:
     needs: prepare
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner == 'macos-15-intel' && 'macos-15-intel' || inputs.runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-latest' }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
     permissions: {}
     steps:
