@@ -1,4 +1,5 @@
-# ipa-studio-builder: 2.2.1
+# ipa-studio-builder: 3.0.2
+# ipa-studio-flutter: 1
 name: IPA Studio Project Builder
 run-name: 'studio:${{ inputs.build_id }}'
 on:
@@ -8,14 +9,14 @@ on:
         description: Build UUID
         required: true
         type: string
+      wait_for_source:
+        description: Wait for verified background source upload (up to 25 minutes)
+        type: boolean
+        default: false
       source_sha:
         description: release:<id>:<sha256> or legacy immutable commit SHA
         required: true
         type: string
-      native_preview:
-        description: Capture a real simulator screenshot after device compilation
-        type: boolean
-        default: false
       configuration:
         description: Xcode configuration
         type: choice
@@ -48,6 +49,7 @@ jobs:
         env:
           BUILD_ID: ${{ inputs.build_id }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          WAIT_FOR_SOURCE: ${{ inputs.wait_for_source }}
           GH_READ_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/fetch_transfer.py
@@ -64,6 +66,7 @@ jobs:
         env:
           GH_READ_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          WAIT_FOR_SOURCE: ${{ inputs.wait_for_source }}
           BUILD_ID: ${{ inputs.build_id }}
         run: python3 scripts/fetch_transfer.py --cleanup
   compile:
@@ -79,10 +82,23 @@ jobs:
         with:
           name: source-${{ inputs.build_id }}
           path: ${{ runner.temp }}/studio-input
+      - name: Inspect tool requirements without executing source
+        id: requirements
+        run: python3 "$RUNNER_TEMP/studio-input/build_project.py" requirements "$RUNNER_TEMP/studio-input/project.zip" --work "$RUNNER_TEMP/studio-requirements" --output "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
+        if: steps.requirements.outputs.node == 'true'
         with:
           node-version: '22'
+      - name: Install Flutter SDK (pinned stable)
+        if: steps.requirements.outputs.flutter == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 3.44.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/studio-flutter-sdk"
+          command -v pod >/dev/null || brew install cocoapods
+          echo "IPA_STUDIO_FLUTTER_SDK=$RUNNER_TEMP/studio-flutter-sdk" >> "$GITHUB_ENV"
       - name: Install trusted XcodeGen tool
+        if: steps.requirements.outputs.flutter != 'true'
         run: command -v xcodegen >/dev/null || brew install xcodegen
       - name: Compile real unsigned device IPA
         env:
@@ -100,17 +116,13 @@ jobs:
           path: ${{ runner.temp }}/studio-output/
           if-no-files-found: error
           retention-days: 7
-      - name: Real optional simulator preview
-        if: inputs.native_preview == true
-        continue-on-error: true
-        run: python3 "$RUNNER_TEMP/studio-input/build_project.py" preview "$RUNNER_TEMP/studio-input/project.zip" --work "$RUNNER_TEMP/preview-work" --output "$RUNNER_TEMP/preview-output"
-      - uses: actions/upload-artifact@v4
-        if: inputs.native_preview == true
-        with:
-          name: Preview-${{ inputs.build_id }}
-          path: ${{ runner.temp }}/preview-output/
-          if-no-files-found: warn
-          retention-days: 7
+      - name: Retain measured tool timings
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/studio-work/tool-timings.json" ]; then
+            mkdir -p "$RUNNER_TEMP/studio-diagnostics"
+            cp "$RUNNER_TEMP/studio-work/tool-timings.json" "$RUNNER_TEMP/studio-diagnostics/"
+          fi
       - name: Upload diagnostics even on build failure
         if: always()
         uses: actions/upload-artifact@v4

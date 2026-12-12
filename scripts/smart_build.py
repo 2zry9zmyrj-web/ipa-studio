@@ -28,6 +28,9 @@ def analyze(root,config=None):
   patches.append(dict(path='studio.json',reason='Restore missing manifest from saved configuration',beforeHash=None,after=json.dumps(m,indent=2)))
  if app.get('bundleID') and not re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+',app['bundleID']):issue('BUNDLE_ID','error','studio.json','Invalid Bundle ID','Use stable reverse-domain identifier')
  if app.get('version') and not re.fullmatch(r'[0-9]+(?:\.[0-9]+){0,2}',str(app['version'])):issue('VERSION','error','studio.json','Invalid version','Use numeric version components')
+ if {'pubspec.yaml','lib/main.dart','ios/Runner.xcodeproj/project.pbxproj'} <= paths:
+  issue('FLUTTER_BETA','info','pubspec.yaml','Flutter iOS Runner project','Flutter SDK and Xcode validate dependencies and build; native settings preserved')
+  return dict(findings=findings,patches=[],scannedFiles=len(paths))
  swift=[p for p in paths if p.endswith('.swift') and not p.startswith(('server/','Tests/'))]
  entries=[]
  for p in swift:

@@ -20,8 +20,10 @@ import struct
 import uuid
 import unicodedata
 import zipfile
+import time
+import datetime
 
-VERSION = "2.2.0"
+VERSION = "3.0.2"
 MAX_ARCHIVE = 1024 * 1024 * 1024
 MAX_TOTAL = 4 * 1024 * 1024 * 1024
 MAX_FILE = MAX_ARCHIVE
@@ -51,6 +53,21 @@ def contained(root: pathlib.Path, name: str) -> pathlib.Path:
     require(result.is_relative_to(root.resolve()), "Path escapes project")
     return result
 
+FLUTTER_GENERATED = ("ios/.symlinks", "ios/Pods", "ios/Flutter/ephemeral", ".dart_tool", "build", ".git", "android/.gradle", "macos/Flutter/ephemeral", "linux/flutter/ephemeral", "windows/flutter/ephemeral",
+                     "ios/Flutter/Generated.xcconfig", "ios/Flutter/flutter_export_environment.sh",
+                     ".flutter-plugins", ".flutter-plugins-dependencies")
+
+def flutter_root(names):
+    names = set(names)
+    roots = [p[:-len("pubspec.yaml")] for p in names if p == "pubspec.yaml" or p.endswith("/pubspec.yaml")]
+    roots = [p for p in roots if p+"lib/main.dart" in names and p+"ios/Runner.xcodeproj/project.pbxproj" in names]
+    return roots[0] if len(roots) == 1 else None
+
+def flutter_generated(path, root):
+    if root is None or not path.startswith(root): return False
+    relative = path[len(root):]
+    return any(relative == p or relative.startswith(p+"/") for p in FLUTTER_GENERATED)
+
 def extract_checked(source: pathlib.Path, destination: pathlib.Path):
     require(source.stat().st_size <= MAX_ARCHIVE, "ZIP exceeds 1 GiB transfer limit")
     require(not destination.exists() or not any(destination.iterdir()), "Extraction destination must be empty")
@@ -59,7 +76,8 @@ def extract_checked(source: pathlib.Path, destination: pathlib.Path):
         with zipfile.ZipFile(source) as archive:
             entries = archive.infolist()
             require(len(entries) <= MAX_ENTRIES, "ZIP contains too many entries")
-            seen, total = set(), 0
+            flutter = flutter_root(str(safe_relative(e.filename)) for e in entries if not e.is_dir() and not stat.S_ISLNK(e.external_attr >> 16))
+            seen, total, retained_total = set(), 0, 0
             # Validate the entire central directory BEFORE writing any files.
             for entry in entries:
                 path = safe_relative(entry.filename)
@@ -67,21 +85,22 @@ def extract_checked(source: pathlib.Path, destination: pathlib.Path):
                 require(key not in seen, f"Duplicate or case-colliding ZIP entry: {entry.filename}")
                 seen.add(key)
                 mode = entry.external_attr >> 16
-                require(not stat.S_ISLNK(mode), "Symbolic links are not allowed")
-                require(stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR), "Special file is not allowed")
+                require(not stat.S_ISLNK(mode) or flutter_generated(str(path), flutter), "Symbolic links are not allowed outside regenerated Flutter caches")
+                require(stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR) or (stat.S_ISLNK(mode) and flutter_generated(str(path), flutter)), "Special file is not allowed")
                 require(not entry.flag_bits & 1, "Encrypted ZIP archives are not supported")
                 require(entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "Unsupported ZIP compression")
                 require(entry.file_size <= MAX_FILE, "ZIP entry exceeds 1 GiB")
                 total += entry.file_size
+                if not any(x in SKIP for x in path.parts) and not flutter_generated(str(path), flutter): retained_total += entry.file_size
                 require(total <= MAX_TOTAL, "Expanded ZIP exceeds 4 GiB")
                 require(entry.file_size <= 1024 * 1024 or entry.file_size / max(1, entry.compress_size) <= 300,
                         "Suspicious ZIP expansion ratio")
             free = shutil.disk_usage(destination).free
-            require(free > total + 100 * 1024 * 1024, "Insufficient free disk space")
+            require(free > retained_total + 100 * 1024 * 1024, "Insufficient free disk space")
             actual_total = 0
             for entry in entries:
                 path = safe_relative(entry.filename)
-                if any(x in SKIP for x in path.parts):
+                if any(x in SKIP for x in path.parts) or flutter_generated(str(path), flutter):
                     continue
                 target = contained(destination, str(path))
                 if entry.is_dir():
@@ -142,6 +161,9 @@ def detect(root: pathlib.Path, config: dict) -> dict:
     root = root.resolve()
     build = config.get("build", {})
     require(isinstance(build, dict), "build must be an object")
+    if (root / "pubspec.yaml").is_file() and (root / "lib/main.dart").is_file():
+        require((root / "ios/Runner.xcodeproj/project.pbxproj").is_file(), "Flutter requires a standard iOS Runner project; modules/custom layouts are not supported")
+        return {"type": "flutter", "entry": "."}
     explicit = build.get("workspace") or build.get("project")
     if explicit:
         entry = contained(root, explicit)
@@ -183,7 +205,7 @@ def detect(root: pathlib.Path, config: dict) -> dict:
         return {"type": "swift", "entry": "."}
     raise BuildError("No supported app found. Supply project.yml, .xcodeproj, studio.json, or index.html")
 
-def validated_config(config: dict) -> dict:
+def validated_config(config: dict, flutter=False) -> dict:
     app = config.get("app", {})
     require(isinstance(app, dict), "app must be an object")
     # Flat keys are also accepted for mobile client convenience.
@@ -194,7 +216,7 @@ def validated_config(config: dict) -> dict:
         require(bool(re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", str(app["bundleID"]))), "Invalid Bundle ID")
     if "minimumIOS" in app:
         require(bool(re.fullmatch(r"\d{2}(?:\.\d{1,2}){0,2}", str(app["minimumIOS"])))
-                and float(".".join(str(app["minimumIOS"]).split(".")[:2])) >= 16, "minimumIOS must be 16.0 or later")
+                and float(".".join(str(app["minimumIOS"]).split(".")[:2])) >= (12 if flutter else 16), "Invalid minimumIOS for this project type")
     if "version" in app:
         require(bool(re.fullmatch(r"\d+(?:\.\d+){0,2}", str(app["version"]))), "Invalid app version")
     if "buildNumber" in app:
@@ -226,7 +248,7 @@ def prepare(source: pathlib.Path, work: pathlib.Path) -> tuple[pathlib.Path, dic
     override = load_json(extracted / ".studio-config.json")
     if root != extracted:
         override = merge_dict(override, load_json(root / ".studio-config.json"))
-    config = validated_config(merge_dict(config, override))
+    config = validated_config(merge_dict(config, override), flutter=(root / "pubspec.yaml").is_file() and (root / "lib/main.dart").is_file())
     outer_icon = extracted / ".studio-icon.png"
     if root != extracted and outer_icon.is_file():
         shutil.copyfile(outer_icon, root / ".studio-icon.png")
@@ -251,6 +273,14 @@ def clean_env(work: pathlib.Path, extra: dict | None = None):
     pathlib.Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
     if not env["DEVELOPER_DIR"]:
         env.pop("DEVELOPER_DIR")
+    flutter_sdk = os.environ.get("IPA_STUDIO_FLUTTER_SDK")
+    if flutter_sdk:
+        sdk = pathlib.Path(flutter_sdk).resolve()
+        require((sdk / "bin/flutter").is_file(), "Flutter SDK is not installed")
+        env["PATH"] = str(sdk / "bin") + ":" + env["PATH"]
+        env["FLUTTER_ROOT"] = str(sdk)
+        env["PUB_CACHE"] = str(work / "pub-cache")
+        env["FLUTTER_SUPPRESS_ANALYTICS"] = "true"
     if extra:
         # Only app public values, never credentials. Avoid PATH/HOME/loader overrides.
         for k, v in extra.items():
@@ -258,11 +288,37 @@ def clean_env(work: pathlib.Path, extra: dict | None = None):
             env[k] = v
     return env
 
+def archive_requirements(archive: pathlib.Path) -> dict:
+    """Metadata only. No extraction, package install, or execution of project code."""
+    with zipfile.ZipFile(archive) as z:
+        entries=z.infolist()
+        require(len(entries)<=100_000, "Too many ZIP entries")
+        names=[]
+        for entry in entries:
+            path=safe_relative(entry.filename)
+            names.append(path)
+        flutter = flutter_root(str(safe_relative(e.filename)) for e in entries if not e.is_dir() and not stat.S_ISLNK(e.external_attr >> 16)) is not None
+        needs_node=not flutter and any(p.name=="package.json" and not any(x in SKIP for x in p.parts) for p in names)
+        return {"node":needs_node, "flutter":flutter}
+
+def record_tool_timing(work: pathlib.Path,stage: str,started: str,elapsed: float,status: int):
+    # Diagnostic telemetry is best effort; failure to save it must not change compilation behavior.
+    try:
+        target=work/"tool-timings.json"
+        values=json.loads(target.read_text()) if target.is_file() else []
+        values.append({"stage":stage,"startedAt":started,"completedAt":datetime.datetime.now(datetime.timezone.utc).isoformat(),"seconds":round(elapsed,3),"exitCode":status})
+        target.write_text(json.dumps(values[-100:],indent=2))
+    except (OSError,ValueError,TypeError):
+        pass
+
 def run(command: list[str], cwd: pathlib.Path, work: pathlib.Path, capture=False, extra=None):
     print("$ " + " ".join(command[:3]) + (" …" if len(command) > 3 else ""), flush=True)
+    start=time.monotonic();stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
     result = subprocess.run(command, cwd=cwd, env=clean_env(work, extra), text=True,
                             stdout=subprocess.PIPE if capture else None,
                             stderr=subprocess.PIPE if capture else None)
+    label = "compilation" if (command[0]=="xcodebuild" or pathlib.Path(command[0]).name=="flutter") and "build" in command else "packaging" if command[0]=="/usr/bin/zip" else "environment"
+    record_tool_timing(work,label,stamp,time.monotonic()-start,result.returncode)
     require(result.returncode == 0, f"Command failed ({result.returncode}): {command[0]}" +
             (f"\n{result.stderr[-6000:]}" if capture else " — see build log"))
     return result.stdout if capture else ""
@@ -283,7 +339,7 @@ struct WebScreen: UIViewRepresentable {
         let web = WKWebView(frame:.zero,configuration:c); web.navigationDelegate = context.coordinator; web.uiDelegate = context.coordinator
         if let root = Bundle.main.url(forResource:"Web",withExtension:nil) {
             let savedPort = UInt16(exactly:UserDefaults.standard.integer(forKey:"studio.http.port")) ?? 0
-            let server = LocalPreviewServer(root:root,port:savedPort); context.coordinator.server = server
+            let server = WebRuntimeServer(root:root,port:savedPort); context.coordinator.server = server
             server.start { [weak web, weak coordinator = context.coordinator] result in DispatchQueue.main.async {
                 guard let web, let coordinator else { return }
                 switch result {
@@ -297,7 +353,7 @@ struct WebScreen: UIViewRepresentable {
     func updateUIView(_ web: WKWebView,context: Context) {}
     static func dismantleUIView(_ web: WKWebView,coordinator: Coordinator) { coordinator.server?.stop(); web.stopLoading(); web.navigationDelegate = nil; web.uiDelegate = nil }
     final class Coordinator: NSObject,WKNavigationDelegate,WKUIDelegate {
-        var server: LocalPreviewServer?; var url: URL?
+        var server: WebRuntimeServer?; var url: URL?
         func webView(_ webView: WKWebView,decidePolicyFor action: WKNavigationAction,decisionHandler: @escaping (WKNavigationActionPolicy)->Void) {
             guard let url = action.request.url else { decisionHandler(.cancel); return }
             let local = url.scheme == "http" && url.host == "127.0.0.1" && url.port == self.url?.port
@@ -340,9 +396,9 @@ import Network
 import UniformTypeIdentifiers
 
 /// Loopback only. No credentials, native bridge, directory listing or write methods.
-final class LocalPreviewServer {
+final class WebRuntimeServer {
     private var listener: NWListener?
-    private let queue = DispatchQueue(label:"studio.preview.http",qos:.utility)
+    private let queue = DispatchQueue(label:"studio.web.runtime.http",qos:.utility)
     private var connections: [UUID:NWConnection] = [:]
     private var root: URL
     private let requestedPort: UInt16
@@ -489,8 +545,8 @@ def wrap_web(root: pathlib.Path, config: dict, work: pathlib.Path, execute=True)
         target.mkdir()
     safe_relative(entry)
     (wrapper / "WebApp.swift").write_text(WEB_SWIFT.replace("__ENTRY__", swift_literal(entry)), encoding="utf-8")
-    (wrapper / "LocalPreviewServer.swift").write_text(LOCAL_HTTP_SWIFT,encoding="utf-8")
-    generate_spec(wrapper / "project.yml", ["WebApp.swift", "LocalPreviewServer.swift"], [{"path": "Web", "type": "folder", "buildPhase": "resources"}], config["app"])
+    (wrapper / "WebRuntimeServer.swift").write_text(LOCAL_HTTP_SWIFT,encoding="utf-8")
+    generate_spec(wrapper / "project.yml", ["WebApp.swift", "WebRuntimeServer.swift"], [{"path": "Web", "type": "folder", "buildPhase": "resources"}], config["app"])
     return wrapper
 
 def info_overrides(app: dict) -> dict:
@@ -530,12 +586,24 @@ def info_overrides(app: dict) -> dict:
     result["StudioConfiguration"] = {"apiBaseURL": app.get("apiBaseURL", "")}
     return result
 
+def ipa_filename(name):
+    stem = "".join(c if c.isalnum() or c in "-_" else "-" for c in str(name))[:60].strip("-_")
+    return (stem if stem and stem.lower() != "app" else "Project") + ".ipa"
+
+
 def patch_ipa_app(app_dir: pathlib.Path, config: dict):
     info_file = app_dir / "Info.plist"
     require(info_file.is_file(), "Compiled app is missing Info.plist")
     with info_file.open("rb") as reader:
         info = plistlib.load(reader)
     info.update(info_overrides(config["app"]))
+    name = info.get("CFBundleDisplayName") or info.get("CFBundleName")
+    if not name or name.strip().lower() == "app":
+        name = config.get("name") or app_dir.stem
+        if name.strip().lower() == "app":
+            name = app_dir.stem if app_dir.stem.lower() != "app" else "Project"
+    info["CFBundleDisplayName"] = name
+    info["CFBundleName"] = name
     with info_file.open("wb") as writer:
         plistlib.dump(info, writer, fmt=plistlib.FMT_BINARY)
     # All products created here are explicitly unsigned; remove stale embedded signatures.
@@ -642,6 +710,8 @@ def compile_project(root: pathlib.Path, config: dict, info: dict, work: pathlib.
     require(sys.platform == "darwin", "Native compilation requires a macOS runner with Xcode")
     kind = info["type"]
     build = config.get("build", {})
+    if kind == "flutter":
+        return compile_flutter(root, config, work, output, configuration)
     if kind == "web":
         directory = wrap_web(root, config, work)
         entry = directory / "project.yml"
@@ -692,61 +762,49 @@ def compile_project(root: pathlib.Path, config: dict, info: dict, work: pathlib.
     shutil.copytree(products[0], app_dir, symlinks=True)
     final_info = patch_ipa_app(app_dir, config)
     # zip preserves executable permissions and framework symlinks unlike a default ZipFile write.
-    ipa = output / "App.ipa"
+    ipa = output / ipa_filename(final_info.get("CFBundleDisplayName") or final_info.get("CFBundleName") or "Project")
     run(["/usr/bin/zip", "-qry", str(ipa), "Payload"], payload.parent, work)
-    manifest = {"builderVersion": VERSION, "filename": "App.ipa", "sha256": sha256(ipa), "size": ipa.stat().st_size,
+    manifest = {"builderVersion": VERSION, "filename": ipa.name, "sha256": sha256(ipa), "size": ipa.stat().st_size,
                 "bundleID": final_info.get("CFBundleIdentifier", ""), "displayName": final_info.get("CFBundleDisplayName", final_info.get("CFBundleName", "App")),
                 "version": final_info.get("CFBundleShortVersionString", ""), "buildNumber": final_info.get("CFBundleVersion", ""),
                 "minimumIOS": final_info.get("MinimumOSVersion", ""), "scheme": scheme, "configuration": configuration, "signing": "unsigned"}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
 
-def simulator_preview(root, config, info, work, output):
-    require(sys.platform == "darwin", "Native preview requires macOS and Xcode Simulator")
+def compile_flutter(root, config, work, output, configuration=None):
+    """Standard single Runner target. Preserve Flutter/native metadata and entitlements."""
+    sdk = pathlib.Path(os.environ.get("IPA_STUDIO_FLUTTER_SDK", "/nonexistent"))
+    flutter = sdk / "bin/flutter"
+    require(flutter.is_file(), "Flutter SDK missing: update IPA Studio project builder to 3.0.2")
+    mode = configuration or config.get("build", {}).get("configuration", "Release")
+    require(mode in ("Release", "Debug"), "Unsupported Flutter build mode")
+    # Debug Flutter device builds need a development runtime; distribute only release artifacts.
+    require(mode == "Release", "Flutter Beta requires Release configuration for a standalone device IPA")
+    require(not config.get("build", {}).get("scheme") or config["build"]["scheme"] == "Runner", "Flutter Beta supports the default Runner scheme only")
+    run([str(flutter), "--version"], root, work)
+    run([str(flutter), "pub", "get"], root, work)
+    run([str(flutter), "build", "ios", "--release", "--no-codesign", "--no-pub"], root, work)
+    products = list((root / "build/ios/iphoneos").glob("*.app"))
+    require(len(products) == 1, f"Expected one Flutter device .app, found {len(products)}")
+    payload = work / "package/Payload"
+    payload.mkdir(parents=True)
+    app_dir = payload / products[0].name
+    shutil.copytree(products[0], app_dir, symlinks=True)
+    with (app_dir / "Info.plist").open("rb") as reader: info = plistlib.load(reader)
+    executable = info.get("CFBundleExecutable", "")
+    require(isinstance(executable, str) and executable and pathlib.Path(executable).name == executable and (app_dir / executable).is_file(), "Flutter device app is missing its executable")
+    require(info.get("CFBundleIdentifier"), "Flutter app has no Bundle ID")
+    expected = config.get("app", {}).get("bundleID")
+    require(not expected or expected == info["CFBundleIdentifier"], "Flutter Runner Bundle ID differs from source configuration; use a literal Runner Release Bundle ID")
     output.mkdir(parents=True, exist_ok=True)
-    if info["type"] == "web":
-        directory = wrap_web(root, config, work)
-        entry = directory / "project.yml"
-        kind = "xcodegen"
-    elif info["type"] == "swift":
-        directory = root
-        entry = root / ".studio-preview.yml"
-        generate_spec(entry,[{"path":".","excludes":["server","backend","Tests"]}],app=config["app"])
-        kind = "xcodegen"
-    else:
-        entry = contained(root,info["entry"]); directory = entry.parent; kind = info["type"]
-    if kind == "xcodegen":
-        run(["xcodegen","generate","--spec",str(entry)],directory,work)
-        projects = list(directory.glob("*.xcodeproj")); require(len(projects)==1,"Expected one generated project")
-        arguments = ["-project",str(projects[0])]
-    else:
-        arguments = ["-workspace" if kind == "workspace" else "-project",str(entry)]
-    scheme = choose_scheme(parse_xcode_json(run(["xcodebuild",*arguments,"-list","-json"],directory,work,capture=True)),config.get("build",{}).get("scheme"))
-    runtimes = json.loads(run(["xcrun","simctl","list","runtimes","-j"],directory,work,capture=True))["runtimes"]
-    available = [r for r in runtimes if r.get("isAvailable") and "iOS" in r.get("name","")]
-    require(available,"No installed iOS simulator runtime")
-    runtime = sorted(available,key=lambda r:tuple(int(n) for n in r["version"].split(".")))[-1]
-    types = json.loads(run(["xcrun","simctl","list","devicetypes","-j"],directory,work,capture=True))["devicetypes"]
-    devices = [d for d in types if d["name"] == "iPhone 13 Pro"] or [d for d in types if d["name"].startswith("iPhone")]
-    require(devices,"No iPhone simulator device type")
-    device = run(["xcrun","simctl","create","IPAStudioPreview",devices[0]["identifier"],runtime["identifier"]],directory,work,capture=True).strip()
-    try:
-        run(["xcrun","simctl","boot",device],directory,work)
-        run(["xcrun","simctl","bootstatus",device,"-b"],directory,work)
-        derived = work / "PreviewDerived"
-        run(["xcodebuild",*arguments,"-scheme",scheme,"-configuration","Debug","-sdk","iphonesimulator","-destination","id="+device,"-derivedDataPath",str(derived),"CODE_SIGNING_ALLOWED=NO","build"],directory,work,extra=config.get("environment"))
-        products = list((derived/"Build/Products/Debug-iphonesimulator").glob("*.app")); require(len(products)==1,"Expected one simulator app")
-        app = products[0]
-        with (app/"Info.plist").open("rb") as reader: plist = plistlib.load(reader)
-        run(["xcrun","simctl","install",device,str(app)],directory,work)
-        launched = run(["xcrun","simctl","launch",device,plist["CFBundleIdentifier"]],directory,work,capture=True)
-        import time
-        time.sleep(5)
-        # A screenshot is real simulator output, not proof of complete UI correctness.
-        run(["xcrun","simctl","io",device,"screenshot",str(output/"preview.png")],directory,work)
-        (output/"preview.json").write_text(json.dumps({"device":devices[0]["name"],"runtime":runtime["name"],"bundleID":plist["CFBundleIdentifier"],"launch":launched,"kind":"real-simulator-screenshot","uiTests":False},indent=2))
-    finally:
-        run(["xcrun","simctl","delete",device],directory,work,capture=True)
+    ipa = output / ipa_filename(info.get("CFBundleDisplayName") or info.get("CFBundleName") or "Flutter")
+    run(["/usr/bin/zip", "-qry", str(ipa), "Payload"], payload.parent, work)
+    manifest = {"builderVersion": VERSION, "filename": ipa.name, "sha256": sha256(ipa), "size": ipa.stat().st_size,
+                "bundleID": info.get("CFBundleIdentifier", ""), "displayName": info.get("CFBundleDisplayName", info.get("CFBundleName", "Flutter")),
+                "version": info.get("CFBundleShortVersionString", ""), "buildNumber": info.get("CFBundleVersion", ""),
+                "minimumIOS": info.get("MinimumOSVersion", ""), "scheme": "Runner", "configuration": mode, "signing": "unsigned"}
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
 
 def sha256(path: pathlib.Path):
     digest = hashlib.sha256()
@@ -757,7 +815,7 @@ def sha256(path: pathlib.Path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("inspect", "build", "preview"))
+    parser.add_argument("command", choices=("inspect", "build", "requirements"))
     parser.add_argument("archive", type=pathlib.Path)
     parser.add_argument("--work", type=pathlib.Path, required=True)
     parser.add_argument("--output", type=pathlib.Path)
@@ -766,15 +824,17 @@ def main(argv=None):
     args.work = args.work.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
     try:
+        if args.command == "requirements":
+            value=archive_requirements(args.archive.resolve())
+            if args.output is not None:args.output.write_text("node="+str(value["node"]).lower()+"\nflutter="+str(value["flutter"]).lower()+"\n")
+            else:print(json.dumps(value))
+            return 0
         root, config, info = prepare(args.archive.resolve(), args.work)
         from smart_build import analyze
         preflight = analyze(root, config)
         print(json.dumps({"smartPreflight":preflight["findings"]}, ensure_ascii=False))
         require(not any(f["severity"] == "error" for f in preflight["findings"]), "Smart preflight found blocking configuration issues")
         print(json.dumps({"builderVersion":VERSION, "detected":info, "app":{k:config["app"][k] for k in ("bundleID", "version", "minimumIOS") if k in config["app"]}}, ensure_ascii=False, indent=2))
-        if args.command == "preview":
-            require(args.output is not None, "--output is required for preview")
-            simulator_preview(root, config, info, args.work, args.output.resolve())
         if args.command == "build":
             require(args.output is not None, "--output is required for build")
             compile_project(root, config, info, args.work, args.output.resolve(), args.configuration)

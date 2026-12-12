@@ -6,6 +6,9 @@ import os
 import pathlib
 import re
 import shutil
+import time
+import tempfile
+import zipfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -104,6 +107,33 @@ def fetch(repo,build_id,source,token,destination):
             while data := reader.read(1024**2):
                 total += len(data); checked(total <= MAX_ZIP,'Legacy archive too large'); out.write(data)
         return
+    reused = re.fullmatch(r'artifact:([1-9][0-9]*):([a-f0-9]{64})',source)
+    if reused:
+        artifact_id, expected = reused.groups()
+        metadata = api(root+'/actions/artifacts/'+artifact_id,token)
+        checked(metadata.get('expired') is False and metadata.get('name','').startswith('source-'),'Invalid source artifact')
+        size = metadata.get('size_in_bytes',0)
+        checked(type(size) is int and 0 <= size <= MAX_ZIP+8*1024**2,'Invalid source artifact size')
+        checked(shutil.disk_usage(destination.parent).free > size+50*1024**2,'Insufficient space for source artifact')
+        with tempfile.TemporaryFile(dir=destination.parent) as staging:
+            with open_asset('https://api.github.com'+root+'/actions/artifacts/'+artifact_id+'/zip',token) as reader:
+                total = 0
+                while chunk := reader.read(1024**2):
+                    total += len(chunk); checked(total <= MAX_ZIP+8*1024**2,'Source artifact too large'); staging.write(chunk)
+            staging.seek(0)
+            with zipfile.ZipFile(staging) as archive:
+                entries = [e for e in archive.infolist() if e.filename == 'project.zip']
+                checked(len(entries)==1 and entries[0].file_size <= MAX_ZIP,'Source artifact needs one project.zip')
+                checked(shutil.disk_usage(destination.parent).free > entries[0].file_size+50*1024**2,'Insufficient space for reused project')
+                checksum = hashlib.sha256(); written = 0
+                try:
+                    with archive.open(entries[0]) as reader, destination.open('xb') as output:
+                        while chunk := reader.read(1024**2):
+                            written += len(chunk); checked(written <= MAX_ZIP,'Project archive too large'); checksum.update(chunk); output.write(chunk)
+                    checked(checksum.hexdigest() == expected,'Reused source SHA-256 mismatch')
+                except BaseException:
+                    destination.unlink(missing_ok=True); raise
+        return
     match = re.fullmatch(r'release:([1-9][0-9]*):([a-f0-9]{64})',source)
     checked(match,'Invalid release transfer reference')
     release_id,expected = match.groups()
@@ -137,9 +167,19 @@ def cleanup(repo, build_id, source, token):
     checked(release.get('draft') is True and release.get('tag_name') == 'studio-transfer-'+build_id and release.get('body') == 'sha256:'+expected,'Refusing to delete unrelated release')
     api(path,token,method='DELETE')
 
+def receive_with_wait(repo,build_id,source,token,destination,wait_seconds=0,clock=time.monotonic,sleep=time.sleep):
+    """Only a missing completion manifest is retryable. Corruption/auth/traversal are fatal."""
+    deadline=clock()+wait_seconds
+    while True:
+        try: return fetch(repo,build_id,source,token,destination)
+        except ValueError as error:
+            if str(error) != 'Transfer is not complete' or clock() >= deadline: raise
+            sleep(min(15,max(0,deadline-clock())))
+
 if __name__ == '__main__':
     import sys
     if '--cleanup' in sys.argv:
         cleanup(os.environ['GITHUB_REPOSITORY'],os.environ['BUILD_ID'],os.environ['SOURCE_SHA'],os.environ['GH_READ_TOKEN'])
     else:
-        fetch(os.environ['GITHUB_REPOSITORY'],os.environ['BUILD_ID'],os.environ['SOURCE_SHA'],os.environ['GH_READ_TOKEN'],pathlib.Path('input/project.zip'))
+        wait=1500 if os.environ.get('WAIT_FOR_SOURCE') == 'true' else 0
+        receive_with_wait(os.environ['GITHUB_REPOSITORY'],os.environ['BUILD_ID'],os.environ['SOURCE_SHA'],os.environ['GH_READ_TOKEN'],pathlib.Path('input/project.zip'),wait_seconds=wait)
