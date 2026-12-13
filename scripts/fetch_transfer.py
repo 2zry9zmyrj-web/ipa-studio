@@ -62,7 +62,7 @@ def validate_manifest(manifest,build_id,expected):
     size = manifest.get('bytes')
     checked(type(size) is int and 0 < size <= MAX_ZIP,'Transfer exceeds 1 GiB')
     chunks = manifest.get('chunks')
-    checked(isinstance(chunks,list) and 1 <= len(chunks) <= 256,'Invalid chunk count')
+    checked(isinstance(chunks,list) and 1 <= len(chunks) <= 512,'Invalid chunk count')
     total = 0
     for index,chunk in enumerate(chunks):
         checked(chunk.get('name') == f'part-{index:05d}','Invalid chunk sequence')
@@ -171,7 +171,7 @@ def fetch(repo,build_id,source,token,destination):
     while True:
         values = api(root+f'/releases/{release_id}/assets?per_page=100&page={page}',token)
         assets += values
-        checked(len(assets) <= 300,'Too many assets')
+        checked(len(assets) <= 600,'Too many assets')
         if len(values) < 100: break
         page += 1
     def opener(asset):

@@ -23,7 +23,7 @@ import zipfile
 import time
 import datetime
 
-VERSION = "3.0.3"
+VERSION = "3.0.4"
 MAX_ARCHIVE = 1024 * 1024 * 1024
 MAX_TOTAL = 4 * 1024 * 1024 * 1024
 MAX_FILE = MAX_ARCHIVE
