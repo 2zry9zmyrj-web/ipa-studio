@@ -23,7 +23,7 @@ import zipfile
 import time
 import datetime
 
-VERSION = "3.0.4"
+VERSION = "3.0.8"
 MAX_ARCHIVE = 1024 * 1024 * 1024
 MAX_TOTAL = 4 * 1024 * 1024 * 1024
 MAX_FILE = MAX_ARCHIVE
@@ -288,6 +288,84 @@ def clean_env(work: pathlib.Path, extra: dict | None = None):
             env[k] = v
     return env
 
+def swift_version429(text):
+    match=re.search(r"(?:swift-tools-version\s*:\s*|Swift version\s+)([0-9]+(?:\.[0-9]+){1,2})",text,re.I)
+    return tuple(int(v) for v in match.group(1).split("."))+((0,) if match and len(match.group(1).split("."))==2 else ()) if match else None
+
+def archive_swift429(archive):
+    minimum=(0,0,0);packages=[];budget=0
+    with zipfile.ZipFile(archive) as z:
+        require(len(z.infolist())<=MAX_ENTRIES,"Too many ZIP entries")
+        for entry in z.infolist():
+            path=safe_relative(entry.filename)
+            if path.name not in ("Package.swift","Package.resolved") or any(v in SKIP for v in path.parts):continue
+            require(entry.file_size<=512*1024,"Package metadata too large")
+            budget+=entry.file_size;require(budget<=8*1024*1024,"Too much package metadata")
+            text=z.read(entry).decode("utf-8",errors="replace")
+            if path.name=="Package.swift":
+                version=swift_version429(text[:8192])
+                if version:minimum=max(minimum,version)
+            else:
+                value=json.loads(text);pins=value.get("pins",value.get("object",{}).get("pins",[]))
+                for pin in pins:
+                    packages.append({"identity":pin.get("identity",pin.get("package","")),"state":pin.get("state",{}),"location":pin.get("location",pin.get("repositoryURL",""))})
+    return {"minimumSwift":list(minimum),"packages":packages,"remoteRequirementsKnown":False}
+
+def dependency_swift429(requirements, fetch=None):
+    # Read only exact pinned public GitHub manifests. Never send tokens or execute Swift.
+    import urllib.request,concurrent.futures
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,*a,**kw):return None
+    def read(url):
+        with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url,headers={"User-Agent":"IPA-Studio-Toolchain"}),timeout=4) as response:
+            data=response.read(524289)
+            require(len(data)<=524288,"Remote Package.swift too large")
+            return data.decode("utf-8",errors="replace")
+    def inspect(pin):
+        match=re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",pin.get("location", ""))
+        revision=pin.get("state",{}).get("revision", "")
+        result={"identity":pin.get("identity",""),"verified":False}
+        if not match or not re.fullmatch(r"[a-fA-F0-9]{40}",revision):return result
+        url="https://raw.githubusercontent.com/"+match[1]+"/"+match[2]+"/"+revision+"/Package.swift"
+        try:
+            version=swift_version429((fetch or read)(url)[:8192])
+            if version:result.update(verified=True,minimumSwift=list(version),revision=revision)
+        except Exception:pass  # Unknown private/offline manifests are not guessed or blocked.
+        return result
+    pins=requirements["packages"][:8]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:findings=list(pool.map(inspect,pins))
+    value=dict(requirements);value["dependencies"]=findings
+    value["minimumSwift"]=list(max([tuple(requirements["minimumSwift"])]+[tuple(v["minimumSwift"]) for v in findings if v["verified"]]))
+    value["remoteRequirementsKnown"]=len(requirements["packages"])==len(findings) and all(v["verified"] for v in findings)
+    return value
+
+def select_toolchain429(minimum, candidates):
+    # Candidates are observed installed toolchains, never assumed from a runner label.
+    valid=[v for v in candidates if tuple(v["swift"])>=tuple(minimum) and v.get("iphoneOS")]
+    require(bool(valid),"SWIFT_TOOLCHAIN_INCOMPATIBLE: required Swift "+".".join(map(str,minimum))+"; no compatible installed iOS Xcode toolchain. Select a newer compatible runner or confirm a dependency change.")
+    return sorted(valid,key=lambda v:tuple(v["swift"]))[-1]
+
+def installed_toolchains429():
+    found=[]
+    for app in sorted(pathlib.Path("/Applications").glob("Xcode*.app")):
+        developer=app/"Contents/Developer"
+        env={"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","DEVELOPER_DIR":str(developer)}
+        try:
+            result=subprocess.run(["/usr/bin/xcrun","swift","--version"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+            sdk=subprocess.run(["/usr/bin/xcrun","--sdk","iphoneos","--show-sdk-version"],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+            version=swift_version429(result.stdout)
+            if result.returncode==0 and sdk.returncode==0 and version:found.append({"path":str(developer),"swift":version,"iphoneOS":sdk.stdout.strip()})
+        except (OSError,subprocess.TimeoutExpired):continue
+    return found
+
+def toolchain_plan429(archive):
+    sidecar=archive.parent/"toolchain-requirements.json"
+    requirements=json.loads(sidecar.read_text()) if sidecar.is_file() and sidecar.stat().st_size<=131072 else dependency_swift429(archive_swift429(archive))
+    require(sys.platform=="darwin","Toolchain validation requires macOS")
+    candidates=installed_toolchains429()
+    choice=select_toolchain429(requirements["minimumSwift"],candidates)
+    return {"requirements":requirements,"installed":candidates,"selected":choice}
+
 def archive_requirements(archive: pathlib.Path) -> dict:
     """Metadata only. No extraction, package install, or execution of project code."""
     with zipfile.ZipFile(archive) as z:
@@ -299,7 +377,7 @@ def archive_requirements(archive: pathlib.Path) -> dict:
             names.append(path)
         flutter = flutter_root(str(safe_relative(e.filename)) for e in entries if not e.is_dir() and not stat.S_ISLNK(e.external_attr >> 16)) is not None
         needs_node=not flutter and any(p.name=="package.json" and not any(x in SKIP for x in p.parts) for p in names)
-        return {"node":needs_node, "flutter":flutter}
+        return {"node":needs_node, "flutter":flutter,"pods":any(p.name=="Podfile" and not any(x in SKIP for x in p.parts) for p in names)}
 
 def record_tool_timing(work: pathlib.Path,stage: str,started: str,elapsed: float,status: int):
     # Diagnostic telemetry is best effort; failure to save it must not change compilation behavior.
@@ -311,16 +389,86 @@ def record_tool_timing(work: pathlib.Path,stage: str,started: str,elapsed: float
     except (OSError,ValueError,TypeError):
         pass
 
+def cache_plan429(archive, project, mode, configuration, xcode, sdk, arch):
+    require(mode in ("Auto", "Ultra Fast", "Clean Build", "Debug"), "Invalid build mode")
+    require(configuration in ("Debug", "Release"), "Invalid cache configuration")
+    require(re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", project), "Invalid cache project identity")
+    compatibility = hashlib.sha256(json.dumps([VERSION, project, configuration, xcode, sdk, arch], sort_keys=True).encode())
+    dependencies = hashlib.sha256();content=hashlib.sha256();names=set();unlocked=False
+    sensitive = {"Package.resolved", "Package.swift", "Podfile", "Podfile.lock", "pubspec.yaml", "pubspec.lock", "package-lock.json", "project.yml", "project.yaml", "project.pbxproj", "studio.json", ".studio-config.json"}
+    with zipfile.ZipFile(archive) as z:
+        require(len(z.infolist())<=MAX_ENTRIES, "Too many entries for cache plan")
+        require(sum(e.file_size for e in z.infolist())<=MAX_TOTAL,"Cache input exceeds expanded limit")
+        for entry in sorted(z.infolist(), key=lambda e:e.filename):
+            path=safe_relative(entry.filename);names.add(path.name)
+            if not entry.is_dir():
+                content.update(json.dumps([str(path),entry.file_size],ensure_ascii=True).encode());file_digest=hashlib.sha256();length=0
+                with z.open(entry) as reader:
+                    while block:=reader.read(1024**2):
+                        length+=len(block);require(length<=MAX_FILE,"Cache input entry too large");file_digest.update(block)
+                content.update(file_digest.digest())
+            if path.name in sensitive:
+                require(entry.file_size<=4*1024**2, "Cache configuration file too large")
+                value=z.read(entry)
+                dependencies.update(str(path).encode()+b"\0"+value)
+    unlocked=("Package.swift" in names and "Package.resolved" not in names) or ("Podfile" in names and "Podfile.lock" not in names) or ("pubspec.yaml" in names and "pubspec.lock" not in names)
+    compatibility.update(dependencies.digest())
+    prefix="studio429-"+compatibility.hexdigest()+"-"
+    return {"key":prefix+content.hexdigest(), "prefix":prefix, "enabled":mode not in ("Clean Build", "Debug") and not unlocked and all(v!="unknown" for v in (xcode,sdk,arch))}
+
+
+def restore_file_stamps429(directory, work):
+    path=work/"file-stamps.json"
+    previous={}
+    if path.exists() and not path.is_symlink() and path.stat().st_size<=20*1024**2:
+        try:previous=json.loads(path.read_text())
+        except (ValueError,OSError):pass
+    if not isinstance(previous,dict):previous={}
+    result={}
+    for file in directory.rglob("*"):
+        if file.is_symlink() or not file.is_file():continue
+        relative=str(file.relative_to(directory));digest=sha256(file);old=previous.get(relative)
+        if isinstance(old,dict) and old.get("sha")==digest and isinstance(old.get("mtime"),(int,float)) and 0<old["mtime"]<=time.time():
+            os.utime(file,(old["mtime"],old["mtime"]))
+        result[relative]={"sha":digest,"mtime":file.stat().st_mtime}
+        require(len(result)<=MAX_ENTRIES,"Too many files for incremental manifest")
+    path.write_text(json.dumps(result,sort_keys=True))
+
+
+def cold_retry429(command, directory, work, extra, cache_hit):
+    try:
+        return run(command, directory, work, extra=extra)
+    except BuildError as error:
+        diagnostic=str(error).lower()
+        deterministic=("error:","swift tools version","swift_toolchain_incompatible","no such module","could not resolve package","undeclared","cannot find","syntax error","deployment target","no such file")
+        if not cache_hit or any(v in diagnostic for v in deterministic):raise
+        # One clean retry, never recursive. The failing log remains in compile.log.
+        for name in ("DerivedData", "SourcePackages", "pub-cache", "home/Library/Caches/CocoaPods"):
+            path=work/name
+            if path.is_symlink():path.unlink()
+            elif path.exists():shutil.rmtree(path)
+        if pathlib.Path(command[0]).name=="flutter":run([command[0],"pub","get"],directory,work)
+        (work/"cache-retry.json").write_text(json.dumps({"cleanRetry":True,"time":time.time()}))
+        return run(command, directory, work, extra=extra)
+
+
 def run(command: list[str], cwd: pathlib.Path, work: pathlib.Path, capture=False, extra=None):
     print("$ " + " ".join(command[:3]) + (" …" if len(command) > 3 else ""), flush=True)
     start=time.monotonic();stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    result = subprocess.run(command, cwd=cwd, env=clean_env(work, extra), text=True,
-                            stdout=subprocess.PIPE if capture else None,
-                            stderr=subprocess.PIPE if capture else None)
-    label = "compilation" if (command[0]=="xcodebuild" or pathlib.Path(command[0]).name=="flutter") and "build" in command else "packaging" if command[0]=="/usr/bin/zip" else "environment"
+    if capture:
+        result = subprocess.run(command,cwd=cwd,env=clean_env(work,extra),text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    else:
+        tail=""
+        with subprocess.Popen(command,cwd=cwd,env=clean_env(work,extra),text=True,errors="replace",stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as process:
+            while True:
+                block=process.stdout.read(8192)
+                if not block:break
+                print(block,end="",flush=True);tail=(tail+block)[-6000:]
+            result=subprocess.CompletedProcess(command,process.wait(),stdout="",stderr=tail)
+    label = "dependencies" if pathlib.Path(command[0]).name in ("pod", "npm") or "pub" in command else "compilation" if (command[0]=="xcodebuild" or pathlib.Path(command[0]).name=="flutter") and "build" in command else "packaging" if command[0]=="/usr/bin/zip" else "environment"
     record_tool_timing(work,label,stamp,time.monotonic()-start,result.returncode)
     require(result.returncode == 0, f"Command failed ({result.returncode}): {command[0]}" +
-            (f"\n{result.stderr[-6000:]}" if capture else " — see build log"))
+            (f"\n{result.stderr[-6000:]}" if result.stderr else " — see build log"))
     return result.stdout if capture else ""
 
 WEB_SWIFT = r'''import SwiftUI
@@ -695,14 +843,20 @@ def parse_xcode_json(value: str):
                 pass
     raise BuildError("Xcode did not return valid project JSON")
 
-def choose_scheme(data: dict, requested=None):
+def has_ios_application(settings):
+    require(isinstance(settings, list), "Xcode did not return build settings array")
+    return any(isinstance(item, dict) and item.get("buildSettings", {}).get("PRODUCT_TYPE") == "com.apple.product-type.application" and
+               any(p in item.get("buildSettings", {}).get("SUPPORTED_PLATFORMS", "") for p in ("iphoneos", "iphonesimulator")) for item in settings)
+
+
+def choose_scheme(data: dict, requested=None, application_schemes=None):
     body = data.get("workspace", data.get("project", {}))
     schemes = body.get("schemes", [])
     if requested:
         require(requested in schemes, f"Scheme {requested!r} does not exist; available: {', '.join(schemes)}")
         return requested
-    if "App" in schemes:
-        return "App"
+    if application_schemes is not None:
+        schemes = [s for s in schemes if s in application_schemes]
     require(len(schemes) == 1, f"Choose build.scheme in studio.json; available schemes: {', '.join(schemes)}")
     return schemes[0]
 
@@ -733,9 +887,24 @@ def compile_project(root: pathlib.Path, config: dict, info: dict, work: pathlib.
         project_args = ["-project", str(projects[0])]
     else:
         project_args = ["-workspace" if kind == "workspace" else "-project", str(entry)]
+    if (directory/"Podfile").is_file():
+        require(shutil.which("pod"), "CocoaPods is required by this project")
+        command=["pod", "install"]+(["--deployment"] if (directory/"Podfile.lock").exists() else [])
+        run(command,directory,work)
+        workspaces=list(directory.glob("*.xcworkspace"))
+        if len(workspaces)==1:project_args=["-workspace",str(workspaces[0])]
     listing = parse_xcode_json(run(["xcodebuild", *project_args, "-list", "-json"], directory, work, capture=True))
-    scheme = choose_scheme(listing, build.get("scheme"))
-    configuration = configuration or build.get("configuration", "Release")
+    requested = build.get("scheme")
+    candidates = listing.get("workspace", listing.get("project", {})).get("schemes", [])
+    applications = []
+    for candidate in ([requested] if requested else candidates):
+        require(candidate in candidates, "Requested scheme does not exist")
+        settings = parse_xcode_json(run(["xcodebuild", *project_args, "-scheme", candidate, "-showBuildSettings", "-json", "-destination", "generic/platform=iOS"], directory, work, capture=True))
+        if has_ios_application(settings):
+            applications.append(candidate)
+    require(not requested or requested in applications, "Selected scheme has no iOS application target")
+    scheme = choose_scheme(listing, requested, applications)
+    configuration = "Debug" if os.environ.get("IPA_STUDIO_BUILD_MODE")=="Debug" else (configuration or build.get("configuration", "Release"))
     require(configuration in ("Debug", "Release"), "Only Debug and Release are supported")
     app = config["app"]
     catalog = prepare_icon_catalog(root, config, work)
@@ -745,14 +914,15 @@ def compile_project(root: pathlib.Path, config: dict, info: dict, work: pathlib.
     arguments = ["xcodebuild", *project_args, "-scheme", scheme, "-configuration", configuration,
                  "-sdk", "iphoneos", "-destination", "generic/platform=iOS", "-derivedDataPath", str(derived),
                  "-clonedSourcePackagesDirPath", str(work / "SourcePackages"), "CODE_SIGNING_ALLOWED=NO",
-                 "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY=", "COMPILER_INDEX_STORE_ENABLE=NO"]
+                 "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY=", "COMPILER_INDEX_STORE_ENABLE=NO", "-showBuildTimingSummary"]
     for key, setting in (("bundleID", "PRODUCT_BUNDLE_IDENTIFIER"), ("minimumIOS", "IPHONEOS_DEPLOYMENT_TARGET"),
                          ("version", "MARKETING_VERSION"), ("buildNumber", "CURRENT_PROJECT_VERSION")):
         if key in app and app[key] != "":
             arguments.append(f"{setting}={app[key]}")
     if "devices" in app:
         arguments.append("TARGETED_DEVICE_FAMILY=" + {"iphone":"1", "ipad":"2", "universal":"1,2"}[app["devices"]])
-    run([*arguments, "build"], directory, work, extra=config.get("environment"))
+    restore_file_stamps429(directory,work)
+    cold_retry429([*arguments, "build"], directory, work,config.get("environment"),os.environ.get("IPA_STUDIO_CACHE_HIT")=="true")
     products = list((derived / "Build/Products" / f"{configuration}-iphoneos").glob("*.app"))
     require(len(products) == 1, f"Expected one device .app, found {len(products)}")
     output.mkdir(parents=True, exist_ok=True)
@@ -763,7 +933,7 @@ def compile_project(root: pathlib.Path, config: dict, info: dict, work: pathlib.
     final_info = patch_ipa_app(app_dir, config)
     # zip preserves executable permissions and framework symlinks unlike a default ZipFile write.
     ipa = output / ipa_filename(final_info.get("CFBundleDisplayName") or final_info.get("CFBundleName") or "Project")
-    run(["/usr/bin/zip", "-qry", str(ipa), "Payload"], payload.parent, work)
+    run(["/usr/bin/zip", "-qry", "-1", str(ipa), "Payload"], payload.parent, work)
     manifest = {"builderVersion": VERSION, "filename": ipa.name, "sha256": sha256(ipa), "size": ipa.stat().st_size,
                 "bundleID": final_info.get("CFBundleIdentifier", ""), "displayName": final_info.get("CFBundleDisplayName", final_info.get("CFBundleName", "App")),
                 "version": final_info.get("CFBundleShortVersionString", ""), "buildNumber": final_info.get("CFBundleVersion", ""),
@@ -783,7 +953,7 @@ def compile_flutter(root, config, work, output, configuration=None):
     require(not config.get("build", {}).get("scheme") or config["build"]["scheme"] == "Runner", "Flutter Beta supports the default Runner scheme only")
     run([str(flutter), "--version"], root, work)
     run([str(flutter), "pub", "get"], root, work)
-    run([str(flutter), "build", "ios", "--release", "--no-codesign", "--no-pub"], root, work)
+    cold_retry429([str(flutter), "build", "ios", "--release", "--no-codesign", "--no-pub"], root, work,None,os.environ.get("IPA_STUDIO_CACHE_HIT")=="true")
     products = list((root / "build/ios/iphoneos").glob("*.app"))
     require(len(products) == 1, f"Expected one Flutter device .app, found {len(products)}")
     payload = work / "package/Payload"
@@ -798,7 +968,7 @@ def compile_flutter(root, config, work, output, configuration=None):
     require(not expected or expected == info["CFBundleIdentifier"], "Flutter Runner Bundle ID differs from source configuration; use a literal Runner Release Bundle ID")
     output.mkdir(parents=True, exist_ok=True)
     ipa = output / ipa_filename(info.get("CFBundleDisplayName") or info.get("CFBundleName") or "Flutter")
-    run(["/usr/bin/zip", "-qry", str(ipa), "Payload"], payload.parent, work)
+    run(["/usr/bin/zip", "-qry", "-1", str(ipa), "Payload"], payload.parent, work)
     manifest = {"builderVersion": VERSION, "filename": ipa.name, "sha256": sha256(ipa), "size": ipa.stat().st_size,
                 "bundleID": info.get("CFBundleIdentifier", ""), "displayName": info.get("CFBundleDisplayName", info.get("CFBundleName", "Flutter")),
                 "version": info.get("CFBundleShortVersionString", ""), "buildNumber": info.get("CFBundleVersion", ""),
@@ -815,7 +985,7 @@ def sha256(path: pathlib.Path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("inspect", "build", "requirements"))
+    parser.add_argument("command", choices=("inspect", "build", "requirements", "cache-plan", "toolchain", "swift-requirements"))
     parser.add_argument("archive", type=pathlib.Path)
     parser.add_argument("--work", type=pathlib.Path, required=True)
     parser.add_argument("--output", type=pathlib.Path)
@@ -824,11 +994,38 @@ def main(argv=None):
     args.work = args.work.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
     try:
-        if args.command == "requirements":
-            value=archive_requirements(args.archive.resolve())
-            if args.output is not None:args.output.write_text("node="+str(value["node"]).lower()+"\nflutter="+str(value["flutter"]).lower()+"\n")
+        if args.command == "swift-requirements":
+            value=dependency_swift429(archive_swift429(args.archive.resolve()))
+            if args.output is not None:args.output.write_text(json.dumps(value))
             else:print(json.dumps(value))
             return 0
+        if args.command == "toolchain":
+            value=toolchain_plan429(args.archive.resolve())
+            print(json.dumps({"minimumSwift":value["requirements"]["minimumSwift"],"remoteRequirementsKnown":value["requirements"]["remoteRequirementsKnown"],"selected":value["selected"]}))
+            if args.output is not None:
+                with args.output.open("a") as writer:writer.write("DEVELOPER_DIR="+value["selected"]["path"]+"\n")
+            return 0
+        if args.command == "cache-plan":
+            mode=os.environ.get("IPA_STUDIO_BUILD_MODE", "Auto")
+            identity=os.environ.get("IPA_STUDIO_PROJECT_ID", "") or sha256(args.archive.resolve())
+            value=cache_plan429(args.archive.resolve(),identity,mode,args.configuration or "Release",os.environ.get("IPA_STUDIO_XCODE", "unknown"),os.environ.get("IPA_STUDIO_SDK", "unknown"),os.environ.get("IPA_STUDIO_ARCH", "unknown"))
+            require(args.output is not None, "Missing cache plan output")
+            args.output.write_text("key="+value["key"]+"\nprefix="+value["prefix"]+"\nenabled="+str(value["enabled"]).lower()+"\n")
+            return 0
+        if args.command == "requirements":
+            value=archive_requirements(args.archive.resolve())
+            if args.output is not None:args.output.write_text("node="+str(value["node"]).lower()+"\nflutter="+str(value["flutter"]).lower()+"\npods="+str(value["pods"]).lower()+"\n")
+            else:print(json.dumps(value))
+            return 0
+        if args.command=="build" and os.environ.get("IPA_STUDIO_BUILD_MODE")=="Auto" and os.environ.get("IPA_STUDIO_CACHE_EXACT")!="true":
+            path=args.work/"DerivedData"
+            if path.is_symlink():path.unlink()
+            elif path.exists():shutil.rmtree(path)
+        if args.command=="build" and os.environ.get("IPA_STUDIO_BUILD_MODE") in ("Clean Build","Debug"):
+            for name in ("DerivedData","SourcePackages","pub-cache","home/Library/Caches"):
+                path=args.work/name
+                if path.is_symlink():path.unlink()
+                elif path.exists():shutil.rmtree(path)
         root, config, info = prepare(args.archive.resolve(), args.work)
         from smart_build import analyze
         preflight = analyze(root, config)
